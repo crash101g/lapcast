@@ -138,4 +138,8 @@ On the onn, finish with Developer options > **Revoke USB debugging authorization
 
 This repository contains neither program. Please don't redistribute the edited AirShow copy: it bundles a Google Cast key with no licence of its own, and GPL-3.0 has source-sharing terms.
 
+## License
+
+LapCast's own scripts, shortcut app and artwork are under the [MIT License](LICENSE). AirShow and android-miracast aren't part of this repository and keep their own licences.
+
 LapCast is a personal project. It isn't affiliated with Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).
