@@ -1,0 +1,15 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 480' font-family='Fira Sans,Open Sans,DejaVu Sans,sans-serif'>
+<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#2f6bff'/><stop offset='1' stop-color='#7a3cff'/></linearGradient></defs>
+<rect width='1280' height='480' fill='url(#g)'/>
+<text x='70' y='190' font-size='84' font-weight='700' fill='#fff'>LapCast</text>
+<text x='72' y='248' font-size='29' fill='#e6ebff'>A wireless second monitor for</text>
+<text x='72' y='286' font-size='29' fill='#e6ebff'>Windows 11, from screens you own.</text>
+<rect x='72' y='326' width='134' height='50' rx='25' fill='#fff'/><text x='139' y='359' font-size='23' font-weight='700' fill='#4a4dff' text-anchor='middle'>Win + K</text>
+<text x='226' y='359' font-size='22' fill='#fff'>Nothing to install on the laptop</text>
+<g fill='none' stroke='#fff' stroke-width='6' stroke-linejoin='round' stroke-linecap='round'>
+<rect x='630' y='226' width='190' height='122' rx='10'/><path d='M606 368h238'/>
+<rect x='960' y='62' width='230' height='138' rx='10'/><path d='M1075 200v24M1035 226h80'/>
+<rect x='960' y='278' width='230' height='138' rx='10'/><path d='M1010 432h130'/></g>
+<g fill='none' stroke='#fff' stroke-width='5' stroke-dasharray='2 14' stroke-linecap='round'><path d='M842 262C890 230 900 160 940 138'/><path d='M842 310C890 320 900 340 940 346'/></g>
+<g fill='#fff' text-anchor='middle' font-size='22'><text x='725' y='295'>Laptop</text><text x='1075' y='139'>Linux PC</text><text x='1075' y='355'>onn 4K Pro</text></g>
+</svg>

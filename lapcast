@@ -1,0 +1,273 @@
+#!/bin/bash
+# lapcast: use this PC or the onn box as a wireless display for a Windows laptop (Win+K).
+set -u  # no pipefail: "cmd | grep -q" would fail at random when grep stops reading early
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+VENDOR=$ROOT/vendor LOGS=$ROOT/logs
+ONN=${LAPCAST_ONN:-$(head -1 "$ROOT/onn-address" 2>/dev/null)}
+[ -z "$ONN" ] || [[ $ONN == *:* ]] || ONN=$ONN:5555
+APP=io.github.panictitan.miracast
+SHORTCUT=local.lapcast.shortcut
+SHORTCUT_APK=$ROOT/shortcut/build/lapcast-shortcut.apk
+HELPER=miracast_wfd
+HELPER_LOG=/data/local/tmp/miracast_wfd_shell.log
+AIRSHOW_URL=https://github.com/zitlem/AirShow/releases/download/v0.3.0/AirShow-linux-x86_64.AppImage
+AIRSHOW=$VENDOR/AirShow-0.3.0-x86_64.AppImage
+APK_URL=https://github.com/PanicTitan/android-miracast/releases/download/latest/Miracast-latest.apk
+APK=$VENDOR/miracast-1.0.16.apk
+RUN=$VENDOR/airshow-60hz
+LAUNCHER=$HOME/.local/share/applications/lapcast.desktop
+ICON=$HOME/.local/share/icons/hicolor/scalable/apps/lapcast.svg
+
+usage() { cat <<'H'
+lapcast - use this PC or the onn box as a wireless display for a Windows laptop
+
+  lapcast check             Check the PC and the onn. Changes nothing.
+  lapcast pc [--fullscreen] Start receiving on this PC
+  lapcast onn               Start receiving on the onn (needed after it restarts)
+  lapcast stop [pc|onn]     Stop receiving (both, if you name neither)
+  lapcast logs [pc|onn]     Show recent log lines
+  lapcast launcher          Add lapcast to the COSMIC app list
+  lapcast uninstall [pc|onn] [--dry-run] [--yes]
+                            Undo what lapcast set up. --dry-run only lists it.
+
+On the laptop: press Win+K and pick the PC or the onn, then Win+P for Extend or Duplicate.
+Tell lapcast where the onn is once: echo 192.168.x.x > onn-address   (in lapcast's folder)
+H
+}
+note() { # desktop message when started from the launcher, where there's no terminal
+  [ -t 1 ] && return 0
+  gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+    --method org.freedesktop.Notifications.Notify LapCast 0 lapcast LapCast "$*" '[]' '{}' 8000 >/dev/null 2>&1
+  return 0
+}
+say() { echo "$*"; }
+die() { echo "lapcast: $*" >&2; note "$*"; exit 1; }
+row() { printf '  %-5s %s\n' "$1" "$2"; }
+
+# --- files ---------------------------------------------------------------
+fetch() { # url file: download if missing, and always verify the checksum
+  local want; want=$(awk -v f="vendor/${2##*/}" '$2==f{print $1}' "$ROOT/SHA256SUMS")
+  [ -n "$want" ] || die "no checksum recorded for ${2##*/}"
+  if [ ! -f "$2" ]; then
+    say "Downloading ${2##*/}..."; mkdir -p "$VENDOR"
+    curl -fL --progress-bar -o "$2.part" "$1" || { rm -f "$2.part"; die "download failed: $1"; }
+    if [ "$(sha256sum < "$2.part" | cut -d' ' -f1)" != "$want" ]; then
+      rm -f "$2.part"; die "the download of ${2##*/} doesn't match the recorded checksum, so it was deleted. The project may have replaced its release."
+    fi
+    mv "$2.part" "$2"
+  fi
+  [ "$(sha256sum < "$2" | cut -d' ' -f1)" = "$want" ] || die "$2 doesn't match its recorded checksum; not using it"
+}
+prepare_airshow() {
+  if [ -x "$RUN/AppRun" ]; then
+    python3 -I "$ROOT/lib/patch-airshow.py" "$RUN/usr/bin/airshow" >/dev/null || die "the AirShow copy in $RUN looks damaged. Delete that folder and try again"
+    return
+  fi
+  fetch "$AIRSHOW_URL" "$AIRSHOW"; chmod u+x "$AIRSHOW"
+  say "Unpacking AirShow and adding 1080p60 and the LapCast title..."
+  local tmp; tmp=$(mktemp -d "$VENDOR/unpack.XXXX") || die "can't write to $VENDOR"
+  (cd "$tmp" && "$AIRSHOW" --appimage-extract >/dev/null) &&
+    python3 -I "$ROOT/lib/patch-airshow.py" "$tmp/squashfs-root/usr/bin/airshow" >/dev/null ||
+    { rm -rf "$tmp"; die "could not prepare AirShow"; }
+  rm -rf "$RUN"; mv "$tmp/squashfs-root" "$RUN"; rmdir "$tmp"
+}
+
+# --- PC ------------------------------------------------------------------
+pc_pid() { pgrep -u "$UID" -f "^$RUN/AppRun.wrapped" | head -1; }
+pc_streaming() { grep -aE '^Miracast: (streaming from|session ended)' "$LOGS/airshow.log" 2>/dev/null | tail -1 | grep -q streaming; }
+in_db() { id -nG "$(id -un)" | tr ' ' '\n' | grep -qx netdev; }
+as_netdev() { # run "$1" (a shell command) with the netdev group, in the background
+  if id -nG | tr ' ' '\n' | grep -qx netdev; then setsid bash -c "$1" </dev/null >/dev/null 2>&1 &
+  else setsid sg netdev -c "$1" </dev/null >/dev/null 2>&1 & fi
+}
+retitle() { # the window calls itself AirShow; show LapCast in the title bar (cosmetic)
+  command -v xprop >/dev/null || return 0
+  local w i
+  for i in $(seq 1 10); do
+    for w in $(xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -oE '0x[0-9a-f]+'); do
+      xprop -id "$w" WM_CLASS 2>/dev/null | grep -q '"AirShow"' || continue
+      xprop -id "$w" -f _NET_WM_NAME 8u -set _NET_WM_NAME LapCast; xprop -id "$w" -f WM_NAME 8s -set WM_NAME LapCast
+      return 0
+    done
+    sleep 0.3
+  done
+}
+pc_start() {
+  local mode=--windowed
+  case ${1:-} in '') ;; --fullscreen) mode= ;; *) die "unknown option for pc: $1" ;; esac
+  if [ -n "$(pc_pid)" ]; then say "Already receiving on this PC. On the laptop, press Win+K and pick $(hostname)."; return; fi
+  in_db || die "you aren't in the netdev group, so Win+K can't find this PC. Run: sudo usermod -aG netdev $(id -un)"
+  [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || die "no desktop session found; run this from the desktop"
+  ss -tlnH | grep -qE ':7250\b' && die "something else is using TCP port 7250 (see: ss -tlnp)"
+  prepare_airshow; mkdir -p "$LOGS"
+  [ -f "$LOGS/airshow.log" ] && mv -f "$LOGS/airshow.log" "$LOGS/airshow.previous.log"
+  : > "$LOGS/airshow.log"
+  local q; printf -v q '%q' "$RUN"; local l; printf -v l '%q' "$LOGS"
+  as_netdev "APPDIR=$q GST_REGISTRY=$l/gst-registry.bin QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES=default.debug=true exec $q/AppRun $mode --approval prompt >> $l/airshow.log 2>&1"
+  local i; for i in $(seq 1 60); do
+    grep -qa 'WifiDirectBeacon: ' "$LOGS/airshow.log" && grep -qa 'listening on port 7250' "$LOGS/airshow.log" && break
+    sleep 0.5
+  done
+  local pid; pid=$(pc_pid)
+  [ -n "$pid" ] || die "AirShow didn't start. See: lapcast logs pc"
+  local ifn; ifn=$(sed -nE 's/.*discoverable in Windows Connect.* via ([^ ]+) .*/\1/p' "$LOGS/airshow.log" | tail -1)
+  [ -n "$ifn" ] || die "AirShow started, but Win+K can't find it: $(grep -a 'WifiDirectBeacon' "$LOGS/airshow.log" | tail -1 | sed 's/.*WifiDirectBeacon: //')"
+  as_netdev "exec $(printf '%q' "$ROOT/lib/listen-watch.sh") $pid $l/airshow.log $ifn > $l/listen-watch.log 2>&1"
+  retitle
+  say "Receiving on this PC. On the laptop, press Win+K and pick $(hostname)."; note "Ready. On the laptop, press Win+K and pick $(hostname)."
+}
+pc_stop() {
+  local pid; pid=$(pc_pid)
+  [ -n "$pid" ] || { say "PC: not running."; return; }
+  pc_streaming && say "PC: a laptop is connected; ending its session."
+  kill -TERM "$pid"; local i; for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$pid" 2>/dev/null && die "AirShow (process $pid) didn't close within 15 seconds"
+  say "PC: stopped."
+}
+
+# --- onn -----------------------------------------------------------------
+A() { timeout "${T:-15}" adb -s "$ONN" "$@"; }
+onn_connect() {
+  command -v adb >/dev/null || die "adb isn't installed (sudo apt install adb)"
+  [ -n "$ONN" ] || { echo "no onn address set. Put its IP address in $ROOT/onn-address"; return 1; }
+  timeout 8 adb connect "$ONN" >/dev/null 2>&1
+  case $(timeout 5 adb -s "$ONN" get-state 2>&1) in
+    device) return 0 ;;
+    *unauthorized*) echo "the onn hasn't approved this PC. Accept \"Allow USB debugging?\" on the TV, then try again" ;;
+    *) echo "can't reach the onn at $ONN. Check that it's on and that its address hasn't changed. If it's fine, turn on Developer options > USB debugging on the box" ;;
+  esac
+  return 1
+}
+onn_need() { local why; why=$(onn_connect) || die "$why"; }
+onn_installed() { A shell pm list packages "$APP" | tr -d '\r' | grep -qx "package:$APP"; }
+onn_helper() { A shell pidof "$HELPER" | tr -d '\r'; }
+onn_streaming() { A shell 'dumpsys wifip2p' | grep -q 'curState=GroupCreatedState'; }
+onn_start() {
+  onn_need
+  if ! onn_installed; then
+    fetch "$APK_URL" "$APK"; say "Installing the receiver on the onn..."
+    T=90 A install "$APK" >/dev/null || die "the onn refused the app. Check the TV for a prompt"
+    A shell pm grant "$APP" android.permission.NEARBY_WIFI_DEVICES
+    say "First time only: choose Allow if the TV asks about USB debugging, then set sound, 60 Hz and access control (see README)."
+  fi
+  if [ -f "$SHORTCUT_APK" ] && [ -z "$(A shell pm list packages "$SHORTCUT")" ]; then
+    T=60 A install "$SHORTCUT_APK" >/dev/null && say "Added the LapCast icon to the onn." || say "Couldn't add the LapCast icon to the onn."
+  fi
+  mkdir -p "$LOGS"  # remember this setting: the receiver turns it off during a session
+  onn_streaming || A shell settings get global wifi_scan_always_enabled | tr -d '\r' > "$LOGS/onn-scan-before"
+  A shell am start -n "$APP/.MainActivity" >/dev/null 2>&1 || die "couldn't open the receiver app"
+  local i; for i in $(seq 1 25); do [ -n "$(onn_helper)" ] && break; sleep 1; done
+  [ -n "$(onn_helper)" ] || die "the receiver opened, but its helper didn't start. If the TV shows \"Allow USB debugging?\", accept it and run this again"
+  say "Receiving on the onn. On the laptop, press Win+K and pick the onn."; note "The onn is ready. On the laptop, press Win+K and pick it."
+}
+onn_restore() { # leftovers from a session; harmless if there are none
+  local scan; scan=$(cat "$LOGS/onn-scan-before" 2>/dev/null)
+  case $scan in 0|1) A shell settings put global wifi_scan_always_enabled "$scan" ;; esac
+  A shell "cmd wifi force-low-latency-mode disabled; dumpsys deviceidle whitelist -$APP" >/dev/null 2>&1
+}
+onn_stop() {
+  local why; why=$(onn_connect) || { say "onn: $why."; return 1; }
+  onn_installed || { say "onn: receiver not installed."; return; }
+  A shell am force-stop "$APP"
+  local h; h=$(onn_helper); [ -n "$h" ] && A shell kill $h
+  sleep 1; h=$(onn_helper); [ -n "$h" ] && { say "onn: the helper is still running (process $h)."; return 1; }
+  onn_restore; say "onn: stopped."
+}
+
+# --- commands ------------------------------------------------------------
+cmd_check() {
+  local bad=0 why
+  say "PC"
+  if in_db; then row ok "in the netdev group"; else row FIX "not in the netdev group: sudo usermod -aG netdev $(id -un)"; bad=1; fi
+  if PATH=$PATH:/usr/sbin iw list 2>/dev/null | grep -q 'P2P-device'; then row ok "Wi-Fi card supports Wi-Fi Direct"; else row FIX "no Wi-Fi Direct support found"; bad=1; fi
+  if systemctl is-active -q wpa_supplicant; then row ok "wpa_supplicant is running"; else row FIX "wpa_supplicant isn't running"; bad=1; fi
+  local net; net=$(nmcli -t -f TYPE,STATE,CONNECTION device | grep '^wifi:connected:' | cut -d: -f3-)
+  if [ -n "$net" ]; then row ok "Wi-Fi connected to $net"; else row FIX "Wi-Fi isn't connected"; bad=1; fi
+  if systemctl is-active -q avahi-daemon; then row ok "avahi is running (the laptop needs it to find this PC)"; else row FIX "avahi-daemon isn't running"; bad=1; fi
+  if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then row note "ufw is on: your LAN must be allowed to reach TCP 7250 and UDP 1028"; else row ok "ufw is off"; fi
+  if [ -x "$RUN/AppRun" ]; then row ok "AirShow is ready"; else row note "AirShow will be downloaded on the first 'lapcast pc'"; fi
+  if [ -n "$(pc_pid)" ]; then pc_streaming && row on "receiving, laptop connected" || row on "receiving, waiting for a laptop"
+  elif ss -tlnH | grep -qE ':7250\b'; then row FIX "another program is using TCP 7250"; bad=1
+  else row off "not receiving"; fi
+  say "onn (${ONN:-no address set})"
+  if ! why=$(onn_connect); then row FIX "$why"; bad=1
+  else
+    row ok "$(A shell 'echo "$(getprop ro.product.model), Android $(getprop ro.build.version.release)"' | tr -d '\r')"
+    if A shell dumpsys package com.android.shell | grep -q 'CONFIGURE_WIFI_DISPLAY: granted=true'; then row ok "allows wireless display announcements"; else row FIX "firmware denies CONFIGURE_WIFI_DISPLAY"; bad=1; fi
+    if onn_installed; then
+      row ok "receiver installed"
+      if [ -n "$(onn_helper)" ]; then onn_streaming && row on "receiving, laptop connected" || row on "receiving, waiting for a laptop"
+      else row off "not receiving"; fi
+    else row note "receiver not installed; 'lapcast onn' installs it"; fi
+  fi
+  return $bad
+}
+cmd_stop() {
+  case ${1:-both} in pc) pc_stop ;; onn) onn_stop ;; both) pc_stop; onn_stop ;; *) die "stop what? Use pc or onn" ;; esac
+}
+cmd_logs() {
+  local w=${1:-both}
+  case $w in pc|onn|both) ;; *) die "logs for what? Use pc or onn" ;; esac
+  if [ $w != onn ]; then
+    say "== PC (full log: $LOGS/airshow.log)"
+    { grep -avE '^Cast|libva|keepalive|GET_PARAMETER' "$LOGS/airshow.log" 2>/dev/null || echo "no log yet"; } | tail -40
+    [ -s "$LOGS/listen-watch.log" ] && { say "== PC helper"; tail -5 "$LOGS/listen-watch.log"; }
+  fi
+  if [ $w != pc ]; then
+    onn_need; say "== onn helper"; A shell "tail -15 $HELPER_LOG 2>/dev/null || echo 'no log yet'"
+    local p; p=$(A shell pidof "$APP" | tr -d '\r')
+    if [ -n "$p" ]; then say "== onn app"; A logcat -d --pid="$p" | grep -E ' [IWE] Miracast' | grep -v 'OS-Log' | tail -40; else say "== onn app: not running"; fi
+  fi
+}
+cmd_launcher() {
+  mkdir -p "${LAUNCHER%/*}" "${ICON%/*}"; cp "$ROOT/icons/lapcast.svg" "$ICON"
+  cat > "$LAUNCHER" <<D
+[Desktop Entry]
+Type=Application
+Name=LapCast
+Comment=Use this PC as a wireless display for the laptop
+Exec="$ROOT/lapcast" pc
+Icon=lapcast
+StartupWMClass=AirShow
+Categories=Utility;
+Keywords=miracast;wireless;display;monitor;cast;
+Actions=onn;stop;
+
+[Desktop Action onn]
+Name=Start on the onn
+Exec="$ROOT/lapcast" onn
+
+[Desktop Action stop]
+Name=Stop both
+Exec="$ROOT/lapcast" stop
+D
+  say "Added LapCast to the app list ($LAUNCHER)."
+}
+cmd_uninstall() {
+  local what=both dry= yes= a
+  for a in "$@"; do case $a in pc|onn) what=$a ;; --dry-run) dry=1 ;; --yes) yes=1 ;; *) die "unknown option for uninstall: $a" ;; esac; done
+  say "This will:"
+  [ $what != onn ] && say "  PC:  stop AirShow; delete ~/.config/AirShow, ~/.local/share/AirShow, the launcher, $VENDOR and $LOGS"
+  [ $what != pc ] && say "  onn: remove the receiver app with its settings and permissions, the LapCast icon, its helper and log; restore background Wi-Fi scanning"
+  [ -n "$dry" ] && { say "Dry run: nothing was changed."; return; }
+  if [ -z "$yes" ]; then local r; read -rp "Continue? [y/N] " r || die "not confirmed; nothing changed"; [[ $r == [yY]* ]] || die "cancelled; nothing changed"; fi
+  if [ $what != pc ]; then
+    onn_need
+    if onn_installed; then onn_stop; A uninstall "$APP" >/dev/null || die "couldn't remove the app from the onn"; fi
+    [ -n "$(A shell pm list packages "$SHORTCUT")" ] && A uninstall "$SHORTCUT" >/dev/null
+    A shell rm -f "$HELPER_LOG"; say "onn: removed. To forget the app's adb key: Developer options > Revoke USB debugging authorizations (this also forgets this PC)."
+  fi
+  if [ $what != onn ]; then
+    pc_stop; rm -rf "$HOME/.config/AirShow" "$HOME/.local/share/AirShow" "$VENDOR" "$LOGS"; rm -f "$LAUNCHER" "$ICON"
+    say "PC: removed. To leave the netdev group too: sudo gpasswd -d $(id -un) netdev (then log out and in)."
+    say "You can now delete $ROOT."
+  fi
+}
+
+c=${1:-}; shift || true
+case $c in
+  check) cmd_check ;; pc) pc_start "$@" ;; onn) onn_start ;; stop) cmd_stop "$@" ;; logs) cmd_logs "$@" ;;
+  launcher) cmd_launcher ;; uninstall) cmd_uninstall "$@" ;;
+  -h|--help|help) usage ;; '') usage; exit 2 ;;
+  *) echo "lapcast: unknown command: $c" >&2; usage >&2; exit 2 ;;
+esac

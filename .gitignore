@@ -1,0 +1,6 @@
+vendor/
+logs/
+*.pcap
+shortcut/build/
+onn-address
+CHANGES.md
