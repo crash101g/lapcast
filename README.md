@@ -51,6 +51,8 @@ That's one PC, one box and one Windows 11 laptop. Other hardware may work but ha
 
 - **More Android devices, especially tablets.** The Android receiver LapCast uses was made with tablets in mind, so this could work, but LapCast has only been tested with the onn 4K Pro. It will depend on the model: the tablet needs Android 6 or later, Wi-Fi Direct, and software that lets it receive wireless displays, which some manufacturers may block.
 
+**Not planned: Amazon Fire TV.** Wireless display is already built in, so it doesn't need LapCast. On the Fire TV, open **Enable display mirroring**, then press **Win+K** on the laptop and pick it. We used this with a Fire TV Stick 4K; menus and support can vary by model.
+
 Tried it on a tablet? Please open an issue with the model, Android version and what happened.
 
 ## Get started
