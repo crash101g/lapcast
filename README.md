@@ -4,6 +4,8 @@
 
 **Your laptop deserves a second screen. You probably already own one.**
 
+**Like Apple Sidecar, but for a Windows 11 laptop, using a Linux PC or TV box as the second screen.**
+
 LapCast turns a Linux PC or an onn 4K Pro streaming box into a wireless second monitor for a Windows 11 laptop. Press **Win+K**, pick a screen, and carry on working. It's a real extended desktop with sound, not a shared browser tab.
 
 - **Nothing to install on the laptop.** It uses the wireless display feature built into Windows, with no admin rights needed.
@@ -44,6 +46,12 @@ The hard work is done by two excellent open-source receivers: **[AirShow](https:
 | Disconnects and reconnects | Yes | Yes |
 
 That's one PC, one box and one Windows 11 laptop. Other hardware may work but hasn't been tried. If you test some, please open an issue and say how it went.
+
+## Roadmap
+
+- **More Android devices, especially tablets.** The Android receiver LapCast uses was made with tablets in mind, so this could work, but LapCast has only been tested with the onn 4K Pro. It will depend on the model: the tablet needs Android 6 or later, Wi-Fi Direct, and software that lets it receive wireless displays, which some manufacturers may block.
+
+Tried it on a tablet? Please open an issue with the model, Android version and what happened.
 
 ## Get started
 
@@ -142,4 +150,4 @@ This repository contains neither program. Please don't redistribute the edited A
 
 LapCast's own scripts, shortcut app and artwork are under the [MIT License](LICENSE). AirShow and android-miracast aren't part of this repository and keep their own licences.
 
-LapCast is a personal project. It isn't affiliated with Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).
+LapCast is a personal project. It isn't affiliated with Apple, Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).

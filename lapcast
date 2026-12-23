@@ -1,5 +1,7 @@
 #!/bin/bash
 # lapcast: use this PC or the onn box as a wireless display for a Windows laptop (Win+K).
+# Like Apple Sidecar, but for a Windows 11 laptop, using a Linux PC or TV box as the second screen.
+# Roadmap: more Android devices, especially tablets. Could work, but only the onn 4K Pro is tested.
 set -u  # no pipefail: "cmd | grep -q" would fail at random when grep stops reading early
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 VENDOR=$ROOT/vendor LOGS=$ROOT/logs
