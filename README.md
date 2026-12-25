@@ -97,6 +97,41 @@ On the laptop, press **Win+K** and pick the PC. Choose **Allow** on the PC the f
 
 On the laptop, press **Win+K** and pick the box. After the box restarts, run `./lapcast onn` again; it takes about 10 seconds.
 
+### Casting from a Linux laptop
+
+A Linux laptop can cast to `lapcast pc` too. Choose either sender:
+
+| | GNOME Network Displays | LapCast Express |
+|---|---|---|
+| What it is | The normal app, from Flathub | The same app, rebuilt on your laptop to wait less before sending |
+| Built-in sending delay | 500 ms | 100 ms, or 50 to 500 if you choose |
+| Setup | Quick download | Downloads a few GB of build tools and compiles |
+| Best for | Trying it out, and the steadiest picture | Possibly less lag, with more risk of stutter |
+| Status | Mirroring works from Ubuntu with the COSMIC desktop | New: the full build and the improvement haven't been tested yet |
+
+**Start with the normal app.** If it works but lags, try Express. You can keep both, but only open one at a time.
+
+```sh
+# GNOME Network Displays
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.NetworkDisplays
+flatpak run org.gnome.NetworkDisplays
+```
+
+```sh
+# LapCast Express, from a copy of this folder on the laptop
+sudo apt install flatpak flatpak-builder git python3 appstream appstream-compose
+./lapcast-express build
+./lapcast-express run
+```
+
+With either one, start `./lapcast pc` on the receiving PC, choose the screen to share on the laptop, pick the PC, and choose **Allow** on the PC. For sound, set the laptop's sound output to **Network-Displays**.
+
+- **If Express stutters**, build it again with a longer delay: `./lapcast-express build --delay 200`.
+- **Some lag will remain.** Encoding, Wi-Fi and the receiver's own 100 ms buffer all add to it. Both senders run at 30 Hz.
+- **Extending** needs a desktop that can share a virtual screen. COSMIC 1.12 can't, so it mirrors.
+- **To remove Express**, run `./lapcast-express remove`. The normal app stays.
+
 ## Commands
 
 | Command | What it does |
@@ -108,6 +143,7 @@ On the laptop, press **Win+K** and pick the box. After the box restarts, run `./
 | `lapcast logs [pc\|onn]` | Recent log lines |
 | `lapcast launcher` | Add LapCast to the app list |
 | `lapcast uninstall [pc\|onn] [--dry-run]` | Undo it all |
+| `lapcast-express check\|build\|run\|remove` | The low-delay sender, used on a Linux laptop |
 
 ## Troubleshooting
 
@@ -117,6 +153,8 @@ On the laptop, press **Win+K** and pick the box. After the box restarts, run `./
 | The PC isn't listed | `./lapcast check`, then `./lapcast logs pc` |
 | The onn isn't listed | `./lapcast onn`. The TV should say "Ready for Windows Win + K" |
 | Blurry on the PC | Windows picked a low resolution. Set 1920 x 1080 in Display settings |
+| Lag when casting from a Linux laptop | Try [LapCast Express](#casting-from-a-linux-laptop) |
+| No sound from a Linux laptop | Set the laptop's sound output to **Network-Displays** while casting |
 | No sound on the onn | Unmute from the pencil button, and pick the wireless display as the sound output in Windows |
 
 If your employer's policy blocks wireless displays, LapCast can't change that, and isn't meant to.
@@ -145,11 +183,12 @@ On the onn, finish with Developer options > **Revoke USB debugging authorization
 
 - [AirShow](https://github.com/zitlem/AirShow) by zitlem, GPL-3.0. LapCast downloads it and edits its own local copy ([`lib/patch-airshow.py`](lib/patch-airshow.py)): the 60 Hz mode, and the title on the waiting screen.
 - [android-miracast](https://github.com/PanicTitan/android-miracast) by PanicTitan, Apache-2.0. Used unchanged.
+- [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. LapCast Express downloads its source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), then changes one line: the sending delay.
 
-This repository contains neither program. Please don't redistribute the edited AirShow copy: it bundles a Google Cast key with no licence of its own, and GPL-3.0 has source-sharing terms.
+This repository contains none of these programs. Please don't redistribute the edited AirShow copy: it bundles a Google Cast key with no licence of its own, and GPL-3.0 has source-sharing terms.
 
 ## License
 
-LapCast's own scripts, shortcut app and artwork are under the [MIT License](LICENSE). AirShow and android-miracast aren't part of this repository and keep their own licences.
+LapCast's own scripts, shortcut app and artwork are under the [MIT License](LICENSE). AirShow, android-miracast and GNOME Network Displays aren't part of this repository and keep their own licences.
 
 LapCast is a personal project. It isn't affiliated with Apple, Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).
