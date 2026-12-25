@@ -99,7 +99,7 @@ On the laptop, press **Win+K** and pick the box. After the box restarts, run `./
 
 ### Casting from a Linux laptop
 
-A Linux laptop can cast to `lapcast pc` too. Choose either sender:
+A Linux laptop can cast to `lapcast pc` too. **[Step-by-step instructions](docs/linux-laptop.md)** cover setup, sound and fixes. Choose either sender:
 
 | | GNOME Network Displays | LapCast Express |
 |---|---|---|
@@ -119,8 +119,10 @@ flatpak run org.gnome.NetworkDisplays
 ```
 
 ```sh
-# LapCast Express, from a copy of this folder on the laptop
+# LapCast Express
 sudo apt install flatpak flatpak-builder git python3 appstream appstream-compose
+git clone https://github.com/crash101g/lapcast
+cd lapcast
 ./lapcast-express build
 ./lapcast-express run
 ```
