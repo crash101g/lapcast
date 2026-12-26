@@ -67,6 +67,39 @@ def edit(path, *pairs):
 
 latency = "gst_pipeline_set_latency (GST_PIPELINE (pipeline), %d * GST_MSECOND);"
 edit("src/wfd/wfd-media-factory.c", (latency % 500, latency % delay))
+# Send each frame as soon as it's muxed. With alignment 7 the muxer held a frame's last few
+# packets until more data came, often 20-60 ms later. The onn's receiver takes a 25 ms pause
+# as the end of a frame, so it then dropped the late part and froze until a keyframe.
+edit("src/wfd/wfd-media-factory.c",
+     ("""GstElement *
+wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl *url)""",
+      """/* The muxer hands each frame over as a list of 188-byte packets. Joined into one buffer,
+ * the payloader (max-ptime 0) sends it at once in full-size RTP packets. */
+static GstPadProbeReturn
+mux_join_packets (GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+  GstBufferList *list = GST_PAD_PROBE_INFO_BUFFER_LIST (info);
+  guint n = gst_buffer_list_length (list);
+  GstBuffer *out;
+
+  if (n == 0)
+    return GST_PAD_PROBE_DROP;
+  out = gst_buffer_new ();
+  gst_buffer_copy_into (out, gst_buffer_list_get (list, 0), GST_BUFFER_COPY_METADATA, 0, -1);
+  for (guint i = 0; i < n; i++)
+    gst_buffer_copy_into (out, gst_buffer_list_get (list, i), GST_BUFFER_COPY_MEMORY, 0, -1);
+  gst_pad_push (pad, out);
+  return GST_PAD_PROBE_DROP;
+}
+
+GstElement *
+wfd_media_factory_create_element (GstRTSPMediaFactory *factory, const GstRTSPUrl *url)"""),
+     ('                "alignment", (gint) 7, /* Force the correct alignment for UDP */\n                NULL);\n',
+      '                "alignment", (gint) 0, /* all packets at once; joined below */\n                NULL);\n'
+      '  {\n    g_autoptr(GstPad) mux_src = gst_element_get_static_pad (mpegmux, "src");\n\n'
+      '    gst_pad_add_probe (mux_src, GST_PAD_PROBE_TYPE_BUFFER_LIST, mux_join_packets, NULL, NULL);\n  }\n'),
+     ('                "seqnum-offset", (gint) 0,\n                NULL);\n',
+      '                "seqnum-offset", (gint) 0,\n                "max-ptime", (gint64) 0, /* send what it has, without waiting for more */\n                NULL);\n'))
 edit("src/app/main.c", ('_("GNOME Network Displays")', f'"{name}"'))
 edit("src/nd-window.ui", ('translatable="yes">Network Displays<', f">{name}<"))
 # the name of the sound output
