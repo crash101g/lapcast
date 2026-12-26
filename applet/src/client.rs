@@ -48,6 +48,8 @@ pub enum Found {
 pub enum Phase {
     ChoosingScreen,
     Connecting,
+    /// The first try failed; the client is trying again, keeping the screen that was picked.
+    Retrying,
     Live,
 }
 
@@ -214,6 +216,8 @@ async fn follow(mut child: Child, stop: oneshot::Receiver<()>, out: &mut mpsc::S
 fn phase_from(line: &str) -> Option<Phase> {
     if line.contains("NdStream: Created screencast session") {
         Some(Phase::Connecting)
+    } else if line.contains("NdWfdP2PSink: Couldn't connect, trying again") {
+        Some(Phase::Retrying)
     } else if line.trim_end().ends_with("NdStream: Streaming") {
         Some(Phase::Live)
     } else {
@@ -258,5 +262,7 @@ mod tests {
         assert_eq!(p("NdStream: Created screencast session"), Some(Phase::Connecting));
         assert_eq!(p("NdStream: Starting to stream"), None);
         assert_eq!(p("NdStream: Streaming"), Some(Phase::Live));
+        let retry = "(x:2): Gnd-Message: 10:00:00.000: NdWfdP2PSink: Couldn't connect, trying again (1 more after this)";
+        assert_eq!(phase_from(retry), Some(Phase::Retrying));
     }
 }

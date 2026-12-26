@@ -175,6 +175,7 @@ impl cosmic::Application for Applet {
                 (false, _) => "Stopping…",
                 (_, Phase::ChoosingScreen) => "Choose what to share in the COSMIC window",
                 (_, Phase::Connecting) => "Connecting. Choose Allow on the other PC if it asks",
+                (_, Phase::Retrying) => "Didn't connect yet. Trying again…",
                 (_, Phase::Live) => "Casting",
             };
             col = col.push(widget::text::body(s.name.as_str())).push(widget::text::caption(state));

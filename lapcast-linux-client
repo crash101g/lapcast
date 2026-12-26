@@ -80,7 +80,102 @@ edit("src/nd-manager.c", (known, known + """
   if (uri)
     g_variant_builder_add (sink_builder, "{sv}", "uri", g_variant_new ("s", uri));
 """))
-edit(f"data/{old}.desktop.in", ("Name=GNOME Network Displays", f"Name={name}\nComment=Cast this screen to LapCast\nKeywords=miracast;wireless;display;cast;"))
+# try the connection again if it fails or stalls, keeping the screen that was picked. The onn
+# misses the end of a session and ignores the next request; it recovers seconds later.
+p2p = "src/nd-wfd-p2p-sink.c"
+edit(p2p,
+     ("  guint               server_source_id;\n};",
+      "  guint               server_source_id;\n  guint               tries_left;\n"
+      "  guint               retry_id;\n  guint               p2p_timeout_id;\n};"),
+     ("static void nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self);\n",
+      "static void nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self);\n"
+      "static void p2p_retry_later (NdWFDP2PSink *self);\n"),
+     ("""  nd_wfd_p2p_sink_sink_stop_stream_int (self);
+  self->state = ND_SINK_STATE_ERROR;
+  g_object_notify (G_OBJECT (self), "state");
+}
+
+static void
+nd_wfd_p2p_sink_get_property""",
+      """  nd_wfd_p2p_sink_sink_stop_stream_int (self);
+  if (self->state == ND_SINK_STATE_WAIT_SOCKET && self->tries_left > 0)
+    {
+      p2p_retry_later (self);
+      return;
+    }
+  self->state = ND_SINK_STATE_ERROR;
+  g_object_notify (G_OBJECT (self), "state");
+}
+
+static void
+nd_wfd_p2p_sink_get_property"""),
+     ("""static void
+p2p_connected (GObject      *source_object,""",
+      """static gboolean
+p2p_timeout_cb (gpointer user_data)
+{
+  NdWFDP2PSink *self = user_data;
+
+  self->p2p_timeout_id = 0;
+  if (self->nm_ac && nm_active_connection_get_state (self->nm_ac) != NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
+    {
+      g_message ("NdWfdP2PSink: The connection is taking too long");
+      nm_device_disconnect_async (self->nm_device, NULL, NULL, NULL);
+    }
+  return G_SOURCE_REMOVE;
+}
+
+static void
+p2p_connected (GObject      *source_object,"""),
+     ("""      g_warning ("Error activating connection: %s", error->message);
+      nd_wfd_p2p_sink_sink_stop_stream_int (sink);
+""",
+      """      g_warning ("Error activating connection: %s", error->message);
+      nd_wfd_p2p_sink_sink_stop_stream_int (sink);
+      if (sink->tries_left > 0)
+        {
+          p2p_retry_later (sink);
+          return;
+        }
+"""),
+     ("  sink->nm_ac = ac;\n",
+      "  sink->nm_ac = ac;\n  sink->p2p_timeout_id = g_timeout_add_seconds (20, p2p_timeout_cb, sink);\n"),
+     ("""static NdSink *
+nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
+{""",
+      """static gboolean
+p2p_retry_cb (gpointer user_data)
+{
+  NdWFDP2PSink *self = user_data;
+  g_autoptr(NdFirewalld) firewalld = nd_firewalld_new ();
+
+  self->retry_id = 0;
+  nd_firewalld_ensure_wfd_zone (firewalld, self->cancellable, firewall_ready, self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+p2p_retry_later (NdWFDP2PSink *self)
+{
+  self->tries_left--;
+  g_message ("NdWfdP2PSink: Couldn't connect, trying again (%u more after this)", self->tries_left);
+  self->retry_id = g_timeout_add_seconds (3, p2p_retry_cb, self);
+}
+
+static NdSink *
+nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
+{"""),
+     ("  g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);\n",
+      "  g_return_val_if_fail (self->state == ND_SINK_STATE_DISCONNECTED, NULL);\n  self->tries_left = 2;\n"),
+     ("""nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self)
+{
+""",
+      """nd_wfd_p2p_sink_sink_stop_stream_int (NdWFDP2PSink *self)
+{
+  g_clear_handle_id (&self->p2p_timeout_id, g_source_remove);
+  g_clear_handle_id (&self->retry_id, g_source_remove);
+"""))
+edit(f"data/{old}.desktop.in",("Name=GNOME Network Displays", f"Name={name}\nComment=Cast this screen to LapCast\nKeywords=miracast;wireless;display;cast;"))
 
 meta = pathlib.Path(f"data/{old}.metainfo.xml.in")
 edit(meta, ("<name>GNOME Network Displays</name>", f"<name>{name}</name>"),
