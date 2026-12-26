@@ -13,6 +13,11 @@
  *    codec packet with the SPS and PPS goes before each keyframe, unencrypted.
  *
  * The receiver also asks for our time over UDP, NTP style, to place frames on its clock.
+ *
+ * Sound is a second stream (type 96): RTP over UDP, one ALAC frame of 352 samples per packet,
+ * AES-128-CBC encrypted afresh in each packet. The frames are ALAC's uncompressed kind, which
+ * any ALAC decoder plays, so no encoder is needed and none adds delay. Once a second a sync
+ * packet tells the receiver which of our times goes with which sample.
  */
 
 #include <errno.h>
@@ -35,6 +40,10 @@
 #define USER_AGENT "AirPlay/550.10"
 #define SECONDS_1900_TO_1970 2208988800ULL
 #define FEEDBACK_SECONDS 2
+#define AUDIO_RATE 44100
+#define AUDIO_FRAMES 352                  /* samples per channel in each packet, as the receivers expect */
+#define AUDIO_FORMAT_ALAC_44100_16_2 0x40000
+#define ALAC_FRAME_BYTES 1412             /* 23 header bits, 352 x 2 x 16 sample bits, 3 end bits */
 
 struct _NdAirplay
 {
@@ -59,6 +68,18 @@ struct _NdAirplay
   GByteArray     *sps;
   GByteArray     *pps;
   gboolean        sent_codec;
+
+  guint8          eiv[16];
+  int             audio;                  /* -1 without sound */
+  struct sockaddr_in6 audio_data;
+  struct sockaddr_in6 audio_control;
+  EVP_CIPHER_CTX *cbc;
+  gint16          pcm[AUDIO_FRAMES * 2];
+  guint           pcm_frames;
+  guint16         audio_seq;
+  guint32         audio_rtp;
+  gboolean        audio_started;
+  gint64          next_sync;
 };
 
 /* ------------------------------------------------------------------ clock */
@@ -361,32 +382,100 @@ timing_thread (gpointer data)
 /* The receiver asks for our time unprompted, which a firewall such as ufw turns away. One
  * empty packet from our timing port to the receiver's makes its requests replies to that, which
  * firewalls let in. The receiver ignores an empty packet. */
-static void
-open_timing_path (NdAirplay *ap, GVariant *setup_reply)
+/* The receiver's address with another port, for our IPv6 UDP sockets: these reach IPv4
+ * addresses mapped into IPv6. */
+static gboolean
+receiver_udp_address (NdAirplay *ap, guint64 port, struct sockaddr_in6 *to)
 {
   struct sockaddr_storage peer;
-  struct sockaddr_in6 to = { .sin6_family = AF_INET6 };
   socklen_t len = sizeof peer;
-  guint64 port = 0;
 
-  if (!g_variant_lookup (setup_reply, "timingPort", "t", &port) || port == 0 || port > 65535 ||
-      getpeername (ap->control, (struct sockaddr *) &peer, &len) < 0)
-    return;
+  memset (to, 0, sizeof *to);
+  to->sin6_family = AF_INET6;
+  if (port == 0 || port > 65535 || getpeername (ap->control, (struct sockaddr *) &peer, &len) < 0)
+    return FALSE;
   if (peer.ss_family == AF_INET)
     {
-      /* our timing socket is IPv6, which reaches IPv4 addresses mapped into it */
-      to.sin6_addr.s6_addr[10] = to.sin6_addr.s6_addr[11] = 0xff;
-      memcpy (&to.sin6_addr.s6_addr[12], &((struct sockaddr_in *) &peer)->sin_addr, 4);
+      to->sin6_addr.s6_addr[10] = to->sin6_addr.s6_addr[11] = 0xff;
+      memcpy (&to->sin6_addr.s6_addr[12], &((struct sockaddr_in *) &peer)->sin_addr, 4);
     }
   else if (peer.ss_family == AF_INET6)
     {
-      to.sin6_addr = ((struct sockaddr_in6 *) &peer)->sin6_addr;
-      to.sin6_scope_id = ((struct sockaddr_in6 *) &peer)->sin6_scope_id;
+      to->sin6_addr = ((struct sockaddr_in6 *) &peer)->sin6_addr;
+      to->sin6_scope_id = ((struct sockaddr_in6 *) &peer)->sin6_scope_id;
     }
   else
-    return;
-  to.sin6_port = htons (port);
-  sendto (ap->timing, "", 0, 0, (struct sockaddr *) &to, sizeof to);
+    {
+      return FALSE;
+    }
+  to->sin6_port = htons (port);
+  return TRUE;
+}
+
+static void
+open_timing_path (NdAirplay *ap, GVariant *setup_reply)
+{
+  struct sockaddr_in6 to;
+  guint64 port = 0;
+
+  if (g_variant_lookup (setup_reply, "timingPort", "t", &port) && receiver_udp_address (ap, port, &to))
+    sendto (ap->timing, "", 0, 0, (struct sockaddr *) &to, sizeof to);
+}
+
+/* The sound stream. Without it the cast goes on, silent. */
+static void
+setup_audio (NdAirplay *ap, const char *url)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GVariant) reply = NULL;
+  g_autoptr(GVariant) streams = NULL;
+  GVariantBuilder stream, list;
+  GVariantDict d;
+  guint64 data_port = 0, control_port = 0;
+
+  g_variant_builder_init (&stream, G_VARIANT_TYPE ("a{sv}"));
+  g_variant_builder_add (&stream, "{sv}", "type", g_variant_new_uint64 (96));
+  g_variant_builder_add (&stream, "{sv}", "ct", g_variant_new_uint64 (2)); /* ALAC */
+  g_variant_builder_add (&stream, "{sv}", "spf", g_variant_new_uint64 (AUDIO_FRAMES));
+  g_variant_builder_add (&stream, "{sv}", "audioFormat", g_variant_new_uint64 (AUDIO_FORMAT_ALAC_44100_16_2));
+  g_variant_builder_add (&stream, "{sv}", "controlPort", g_variant_new_uint64 (0)); /* no resends: they'd add delay */
+  g_variant_builder_add (&stream, "{sv}", "latencyMin", g_variant_new_uint64 (AUDIO_RATE / 4));
+  g_variant_builder_add (&stream, "{sv}", "latencyMax", g_variant_new_uint64 (AUDIO_RATE * 2));
+  g_variant_builder_add (&stream, "{sv}", "usingScreen", g_variant_new_boolean (TRUE));
+  g_variant_builder_add (&stream, "{sv}", "isMedia", g_variant_new_boolean (TRUE));
+  g_variant_builder_add (&stream, "{sv}", "audioMode", g_variant_new_string ("default"));
+  g_variant_builder_init (&list, G_VARIANT_TYPE ("av"));
+  g_variant_builder_add (&list, "v", g_variant_builder_end (&stream));
+  g_variant_dict_init (&d, NULL);
+  g_variant_dict_insert_value (&d, "streams", g_variant_builder_end (&list));
+
+  reply = request_plist (ap, "SETUP", url, g_variant_dict_end (&d), &error);
+  if (reply)
+    streams = g_variant_lookup_value (reply, "streams", G_VARIANT_TYPE ("av"));
+  if (streams && g_variant_n_children (streams) > 0)
+    {
+      g_autoptr(GVariant) first = g_variant_get_child_value (streams, 0);
+      g_autoptr(GVariant) info = g_variant_get_variant (first);
+
+      g_variant_lookup (info, "dataPort", "t", &data_port);
+      g_variant_lookup (info, "controlPort", "t", &control_port);
+    }
+  if (!receiver_udp_address (ap, data_port, &ap->audio_data) ||
+      !receiver_udp_address (ap, control_port, &ap->audio_control))
+    {
+      g_message ("NdAirplay: No sound: the receiver didn't set it up (%s)", error ? error->message : "no ports");
+      return;
+    }
+
+  ap->audio = socket (AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (ap->audio < 0)
+    {
+      g_message ("NdAirplay: No sound: %s", g_strerror (errno));
+      return;
+    }
+  ap->cbc = EVP_CIPHER_CTX_new ();
+  RAND_bytes ((guint8 *) &ap->audio_seq, sizeof ap->audio_seq);
+  RAND_bytes ((guint8 *) &ap->audio_rtp, sizeof ap->audio_rtp);
 }
 
 /* Keeps the session alive, as Apple's senders do. */
@@ -446,7 +535,7 @@ nd_airplay_connect (const char *host, guint16 port, GError **error)
   GVariantDict d;
 
   ap->host = g_strdup (host);
-  ap->control = ap->video = ap->timing = -1;
+  ap->control = ap->video = ap->timing = ap->audio = -1;
   g_mutex_init (&ap->control_lock);
 
   ap->control = tcp_connect (host, port, error);
@@ -458,6 +547,7 @@ nd_airplay_connect (const char *host, guint16 port, GError **error)
   /* Any wrapped key will do: we unwrap it the way the receiver will. */
   RAND_bytes (ekey + 16, sizeof ekey - 16);
   RAND_bytes (eiv, sizeof eiv);
+  memcpy (ap->eiv, eiv, sizeof eiv);
   playfair_decrypt (keymsg, ekey, ap->aeskey);
 
   /* the UDP port the receiver asks for our time on */
@@ -521,6 +611,8 @@ nd_airplay_connect (const char *host, guint16 port, GError **error)
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "the receiver didn't open a video port");
       goto fail;
     }
+
+  setup_audio (ap, url);
 
   {
     g_autoptr(GBytes) record = request (ap, "RECORD", url, NULL, NULL, error);
@@ -713,6 +805,135 @@ out:
   return ok;
 }
 
+/* ------------------------------------------------------------------ sound */
+
+typedef struct
+{
+  guint8 *out;
+  gsize   bit;
+} BitWriter;
+
+static void
+put_bits (BitWriter *w, guint32 value, guint count)
+{
+  for (gint i = count - 1; i >= 0; i--)
+    {
+      if ((value >> i) & 1)
+        w->out[w->bit / 8] |= 0x80 >> (w->bit % 8);
+      w->bit++;
+    }
+}
+
+/* An uncompressed ALAC frame: a stereo element marked "not compressed", each sample as a
+ * 16-bit big-endian number, left then right, then the end mark. */
+static void
+make_alac_frame (const gint16 *pcm, guint8 out[ALAC_FRAME_BYTES])
+{
+  BitWriter w = { out, 0 };
+
+  memset (out, 0, ALAC_FRAME_BYTES);
+  put_bits (&w, 1, 3);   /* a channel pair */
+  put_bits (&w, 0, 4);   /* element instance */
+  put_bits (&w, 0, 12);  /* unused */
+  put_bits (&w, 0, 1);   /* a full frame: no sample count follows */
+  put_bits (&w, 0, 2);   /* no shifted bytes */
+  put_bits (&w, 1, 1);   /* not compressed */
+  for (guint i = 0; i < AUDIO_FRAMES * 2; i++)
+    put_bits (&w, (guint16) pcm[i], 16);
+  put_bits (&w, 7, 3);   /* the end */
+}
+
+static void
+send_audio_sync (NdAirplay *ap, guint64 ns)
+{
+  guint8 sync[20] = { ap->audio_started ? 0x80 : 0x90, 0xd4, 0x00, 0x04 };
+
+  sync[4] = ap->audio_rtp >> 24;
+  sync[5] = ap->audio_rtp >> 16;
+  sync[6] = ap->audio_rtp >> 8;
+  sync[7] = ap->audio_rtp;
+  put_be64 (sync + 8, to_ntp (ns, TRUE)); /* counted from 1900, like the timing replies */
+  sync[16] = (ap->audio_rtp + AUDIO_FRAMES) >> 24;
+  sync[17] = (ap->audio_rtp + AUDIO_FRAMES) >> 16;
+  sync[18] = (ap->audio_rtp + AUDIO_FRAMES) >> 8;
+  sync[19] = ap->audio_rtp + AUDIO_FRAMES;
+  sendto (ap->audio, sync, sizeof sync, 0, (struct sockaddr *) &ap->audio_control, sizeof ap->audio_control);
+}
+
+static void
+send_audio_packet (NdAirplay *ap)
+{
+  guint8 packet[12 + ALAC_FRAME_BYTES] = { 0x80, ap->audio_started ? 0x60 : 0xe0 };
+  guint8 *frame = packet + 12;
+  int len = 0;
+  /* the time its first sample was taken: it has just been filled */
+  guint64 ns = now_ns () - (guint64) AUDIO_FRAMES * G_GUINT64_CONSTANT (1000000000) / AUDIO_RATE;
+
+  if (!ap->audio_started || g_get_monotonic_time () >= ap->next_sync)
+    {
+      send_audio_sync (ap, ns);
+      ap->next_sync = g_get_monotonic_time () + G_USEC_PER_SEC;
+    }
+
+  packet[2] = ap->audio_seq >> 8;
+  packet[3] = ap->audio_seq;
+  packet[4] = ap->audio_rtp >> 24;
+  packet[5] = ap->audio_rtp >> 16;
+  packet[6] = ap->audio_rtp >> 8;
+  packet[7] = ap->audio_rtp;
+  make_alac_frame (ap->pcm, frame);
+
+  /* whole blocks only; the last few bytes go as they are */
+  EVP_EncryptInit_ex (ap->cbc, EVP_aes_128_cbc (), NULL, ap->aeskey, ap->eiv);
+  EVP_CIPHER_CTX_set_padding (ap->cbc, 0);
+  EVP_EncryptUpdate (ap->cbc, frame, &len, frame, ALAC_FRAME_BYTES / 16 * 16);
+
+  /* UDP: a packet the network can't take now is dropped, as a late one would be */
+  sendto (ap->audio, packet, sizeof packet, 0, (struct sockaddr *) &ap->audio_data, sizeof ap->audio_data);
+  ap->audio_started = TRUE;
+  ap->audio_seq++;
+  ap->audio_rtp += AUDIO_FRAMES;
+}
+
+/**
+ * nd_airplay_send_audio:
+ * @pcm: 16-bit stereo samples at 44.1 kHz, left and right interleaved, in host order
+ * @frames: how many samples per channel
+ *
+ * Queues sound, sending each 352 samples as soon as they're in. Does nothing if the receiver
+ * has no sound stream. Not thread safe: send from one thread at a time, which can be another
+ * thread than the video's.
+ */
+gboolean
+nd_airplay_send_audio (NdAirplay *ap, const gint16 *pcm, gsize frames)
+{
+  if (g_atomic_int_get (&ap->stop))
+    return FALSE;
+  if (ap->audio < 0)
+    return TRUE;
+  while (frames > 0)
+    {
+      gsize n = MIN (frames, AUDIO_FRAMES - ap->pcm_frames);
+
+      memcpy (ap->pcm + ap->pcm_frames * 2, pcm, n * 2 * sizeof (gint16));
+      ap->pcm_frames += n;
+      pcm += n * 2;
+      frames -= n;
+      if (ap->pcm_frames == AUDIO_FRAMES)
+        {
+          send_audio_packet (ap);
+          ap->pcm_frames = 0;
+        }
+    }
+  return TRUE;
+}
+
+gboolean
+nd_airplay_has_audio (NdAirplay *ap)
+{
+  return ap->audio >= 0;
+}
+
 gboolean
 nd_airplay_alive (NdAirplay *ap)
 {
@@ -744,6 +965,10 @@ nd_airplay_close (NdAirplay *ap)
     close (ap->video);
   if (ap->timing >= 0)
     close (ap->timing);
+  if (ap->audio >= 0)
+    close (ap->audio);
+  if (ap->cbc)
+    EVP_CIPHER_CTX_free (ap->cbc);
   if (ap->control >= 0)
     close (ap->control);
   if (ap->ctr)

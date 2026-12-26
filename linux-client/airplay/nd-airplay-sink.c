@@ -4,6 +4,9 @@
  * network. Then the screen is encoded to H.264 and each frame goes to the receiver from the
  * pipeline's own thread: see nd-airplay.c for the protocol.
  *
+ * Sound: the laptop's sound, as GNOME Network Displays captures it, goes to the receiver as
+ * 16-bit stereo at 44.1 kHz from a second branch of the pipeline.
+ *
  * Colours: the picture is converted with BT.709 limited-range colours and the encoder
  * marks the stream that way, which is what the receivers decode with. A stream without
  * those marks can be decoded with the wrong colours.
@@ -312,6 +315,76 @@ new_sample (GstAppSink *appsink, gpointer data)
   return GST_FLOW_OK;
 }
 
+/* The sound branch's thread. The session outlives the pipeline (it's set before the pipeline
+ * starts and taken after it stops), so this needs no lock, and doesn't wait behind a slow
+ * video frame. */
+static GstFlowReturn
+new_audio_sample (GstAppSink *appsink, gpointer data)
+{
+  NdAirplaySink *self = data;
+  g_autoptr(GstSample) sample = gst_app_sink_pull_sample (appsink);
+  GstBuffer *buffer;
+  GstMapInfo map;
+
+  if (!sample)
+    return GST_FLOW_EOS;
+  buffer = gst_sample_get_buffer (sample);
+  if (self->session && gst_buffer_map (buffer, &map, GST_MAP_READ))
+    {
+      nd_airplay_send_audio (self->session, (const gint16 *) map.data, map.size / (2 * sizeof (gint16)));
+      gst_buffer_unmap (buffer, &map);
+    }
+  return GST_FLOW_OK;
+}
+
+/* Adds the sound branch, if there's sound to send. Without it the cast goes on, silent. */
+static void
+add_audio (NdAirplaySink *self)
+{
+  GstElement *src = NULL, *queue, *convert, *resample, *caps, *out;
+  g_autoptr(GstCaps) raw = NULL;
+  GstAppSinkCallbacks callbacks = { .new_sample = new_audio_sample };
+
+  if (!nd_airplay_has_audio (self->session))
+    return;
+  g_signal_emit_by_name (self, "create-audio-source", &src);
+  if (!src)
+    {
+      g_message ("NdAirplaySink: No sound to send");
+      return;
+    }
+  queue = gst_element_factory_make ("queue", NULL);
+  convert = gst_element_factory_make ("audioconvert", NULL);
+  resample = gst_element_factory_make ("audioresample", NULL);
+  caps = gst_element_factory_make ("capsfilter", NULL);
+  out = gst_element_factory_make ("appsink", NULL);
+  if (!queue || !convert || !resample || !caps || !out)
+    {
+      g_warning ("NdAirplaySink: No sound: a GStreamer element is missing");
+      gst_object_unref (src);
+      g_clear_object (&queue);
+      g_clear_object (&convert);
+      g_clear_object (&resample);
+      g_clear_object (&caps);
+      g_clear_object (&out);
+      return;
+    }
+
+  /* little delay: drop old sound rather than fall behind */
+  g_object_set (queue, "max-size-buffers", 0, "max-size-bytes", 0, "max-size-time", (guint64) 100 * GST_MSECOND, "leaky", 2, NULL);
+  raw = gst_caps_from_string ("audio/x-raw,format=S16LE,rate=44100,channels=2,layout=interleaved");
+  g_object_set (caps, "caps", raw, NULL);
+  g_object_set (out, "sync", FALSE, NULL);
+  gst_app_sink_set_callbacks (GST_APP_SINK (out), &callbacks, self, NULL);
+
+  gst_bin_add_many (GST_BIN (self->pipeline), src, queue, convert, resample, caps, out, NULL);
+  if (!gst_element_link_many (src, queue, convert, resample, caps, out, NULL))
+    {
+      g_warning ("NdAirplaySink: No sound: couldn't build the sound pipeline");
+      gst_bin_remove_many (GST_BIN (self->pipeline), src, queue, convert, resample, caps, out, NULL);
+    }
+}
+
 static gboolean
 bus_cb (GstBus *bus, GstMessage *msg, gpointer data)
 {
@@ -408,6 +481,8 @@ start_pipeline (NdAirplaySink *self, GError **error)
       g_clear_pointer (&self->pipeline, gst_object_unref);
       return FALSE;
     }
+
+  add_audio (self);
 
   bus = gst_pipeline_get_bus (GST_PIPELINE (self->pipeline));
   self->bus_watch = gst_bus_add_watch (bus, bus_cb, self);

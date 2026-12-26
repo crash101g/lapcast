@@ -21,6 +21,10 @@ gboolean   nd_airplay_send_h264 (NdAirplay    *ap,
                                  guint         width,
                                  guint         height,
                                  GError      **error);
+gboolean   nd_airplay_send_audio (NdAirplay   *ap,
+                                  const gint16 *pcm,
+                                  gsize        frames);
+gboolean   nd_airplay_has_audio (NdAirplay    *ap);
 gboolean   nd_airplay_alive     (NdAirplay    *ap);
 void       nd_airplay_close     (NdAirplay    *ap);
 
