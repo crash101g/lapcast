@@ -101,7 +101,7 @@ On the laptop, press **Win+K** and pick the PC. Choose **Allow** on the PC the f
    - Network, Security & Discovery: turn on **Connection access control**, so unknown PCs have to ask
    - Custom > Display: set **Preferred refresh rate** to 60 Hz
    - General & Display: turn on **Remember sound**, then turn sound on from the round pencil button. The app starts muted.
-   - Interface: turn off **Show floating status bar**
+   - Interface: turn off **Show floating status bar**. The remote version starts with it off.
 
 **Using the remote:** the arrows move a white ring, and OK selects. For the pencil button, press Left from **Open Settings**. While a laptop is connected, the arrows and OK go to the laptop; press Back to open the receiver's settings.
 

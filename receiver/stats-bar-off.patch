@@ -1,0 +1,22 @@
+diff --git a/app/src/main/java/io/github/panictitan/miracast/prefs/SinkPreferences.kt b/app/src/main/java/io/github/panictitan/miracast/prefs/SinkPreferences.kt
+index f2f5d93..37b50e8 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/prefs/SinkPreferences.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/prefs/SinkPreferences.kt
+@@ -150,7 +150,7 @@ class SinkPreferences internal constructor(
+         /** Serialized Option D Shortcut Bar layout (Main | More | Hidden). */
+         val shortcutDockLayout: String = ShortcutDockConfig.DEFAULT_SERIALIZED,
+         /** Show the floating status bar (defaults to FPS + Battery only). */
+-        val statsBarEnabled: Boolean = true,
++        val statsBarEnabled: Boolean = false,
+         val statsShowFps: Boolean = true,
+         val statsShowProfile: Boolean = false,
+         val statsShowPreset: Boolean = false,
+@@ -533,7 +533,7 @@ class SinkPreferences internal constructor(
+                 prefs.getString(KEY_SHORTCUT_DOCK_LAYOUT, null),
+                 parsedCustomCommands
+             ).serialize(),
+-            statsBarEnabled = prefs.getBoolean(KEY_STATS_BAR_ENABLED, true),
++            statsBarEnabled = prefs.getBoolean(KEY_STATS_BAR_ENABLED, false),
+             statsShowFps = prefs.getBoolean(KEY_STATS_SHOW_FPS, true),
+             statsShowProfile = if (resetLegacyAllStats) false else rawStatsShowProfile,
+             statsShowPreset = if (resetLegacyAllStats) false else rawStatsShowPreset,
