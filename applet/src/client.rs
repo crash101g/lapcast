@@ -151,6 +151,8 @@ fn tidy(mut list: Vec<Display>) -> Vec<Display> {
 /// Casts to a display until it ends, or `stop` is used or dropped.
 pub fn cast(display: Display, stop: oneshot::Receiver<()>) -> impl Stream<Item = Cast> {
     cosmic::iced::stream::channel(8, async move |mut out: mpsc::Sender<Cast>| {
+        // Before the client starts connecting, so it sees the receiver's first answer.
+        let helper = crate::host::start(&display.uri).await;
         let child = flatpak()
             .args(["run", "--user", "--die-with-parent", "--env=G_MESSAGES_DEBUG=Gnd", "--command=sh", APP])
             .args(["-c", STREAM_SCRIPT, "lapcast", &display.uri])
@@ -159,14 +161,19 @@ pub fn cast(display: Display, stop: oneshot::Receiver<()>) -> impl Stream<Item =
             .stderr(Stdio::piped())
             .spawn();
         let end = match child {
-            Ok(child) => follow(child, stop, &mut out).await,
+            Ok(child) => follow(child, stop, helper, &mut out).await,
             Err(e) => Some(format!("Couldn't start the client: {e}")),
         };
         let _ = out.send(Cast::Ended(end)).await;
     })
 }
 
-async fn follow(mut child: Child, stop: oneshot::Receiver<()>, out: &mut mpsc::Sender<Cast>) -> Option<String> {
+async fn follow(
+    mut child: Child,
+    stop: oneshot::Receiver<()>,
+    mut helper: Option<crate::host::Helper>,
+    out: &mut mpsc::Sender<Cast>,
+) -> Option<String> {
     let mut stdin = child.stdin.take();
     let mut stdout = BufReader::new(child.stdout.take()?).lines();
     let mut stderr = BufReader::new(child.stderr.take()?).lines();
@@ -201,6 +208,9 @@ async fn follow(mut child: Child, stop: oneshot::Receiver<()>, out: &mut mpsc::S
             && next != phase
         {
             phase = next;
+            if phase == Phase::Live {
+                drop(helper.take()); // connected: nothing left to help with
+            }
             let _ = out.send(Cast::Phase(phase)).await;
         }
     }
