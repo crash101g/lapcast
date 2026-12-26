@@ -17,6 +17,7 @@ AIRSHOW_URL=https://github.com/zitlem/AirShow/releases/download/v0.3.0/AirShow-l
 AIRSHOW=$VENDOR/AirShow-0.3.0-x86_64.AppImage
 APK_URL=https://github.com/PanicTitan/android-miracast/releases/download/latest/Miracast-latest.apk
 APK=$VENDOR/miracast-1.0.16.apk
+REMOTE_APK=$VENDOR/miracast-1.0.16-lapcast1.apk  # works with a TV remote; made by receiver/build.sh
 RUN=$VENDOR/airshow-60hz
 LAUNCHER=$HOME/.local/share/applications/lapcast.desktop
 ICON=$HOME/.local/share/icons/hicolor/scalable/apps/lapcast.svg
@@ -148,8 +149,10 @@ onn_streaming() { A shell 'dumpsys wifip2p' | grep -q 'curState=GroupCreatedStat
 onn_start() {
   onn_need
   if ! onn_installed; then
-    fetch "$APK_URL" "$APK"; say "Installing the receiver on the onn..."
-    T=90 A install "$APK" >/dev/null || die "the onn refused the app. Check the TV for a prompt"
+    local apk=$REMOTE_APK
+    [ -f "$apk" ] || { apk=$APK; fetch "$APK_URL" "$APK"; }
+    say "Installing the receiver on the onn..."
+    T=90 A install "$apk" >/dev/null || die "the onn refused the app. Check the TV for a prompt"
     A shell pm grant "$APP" android.permission.NEARBY_WIFI_DEVICES
     say "First time only: choose Allow if the TV asks about USB debugging, then set sound, 60 Hz and access control (see README)."
   fi

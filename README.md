@@ -31,6 +31,7 @@ The hard work is done by two excellent open-source receivers: **[AirShow](https:
 - **Smoother video on Linux.** Staying visible in Win+K takes the PC's Wi-Fi off its channel for half of every second. LapCast pauses that while you're connected. In our test, average Wi-Fi delay dropped from about 23 ms to under 3 ms.
 - **1080p at 60 Hz on Linux.** AirShow 0.3.0 offers 1080p at up to 50 Hz. LapCast adjusts its own unpacked copy to offer 60.
 - **A TV icon.** The Android receiver is made for tablets and has no Google TV tile. LapCast adds one, with no permissions.
+- **TV remote support.** The receiver's buttons only respond to touch. LapCast's optional build lets you use them with the remote.
 - **Checked downloads.** Both receivers are pinned to a known checksum. Anything else is refused.
 - **Plain-English checks.** `lapcast check` tells you what's ready and what to fix.
 
@@ -80,7 +81,14 @@ On the laptop, press **Win+K** and pick the PC. Choose **Allow** on the PC the f
 ### onn 4K Pro
 
 1. On the box, turn on Developer options and USB debugging, and note its IP address.
-2. Optional, for the TV icon: `./shortcut/build.sh` (needs a JDK and the Android SDK).
+2. Optional, but recommended (needs a JDK, 17 or newer, and the Android SDK with platform 35 and build-tools 35.0.0):
+
+   ```sh
+   ./shortcut/build.sh    # the TV icon
+   ./receiver/build.sh    # the receiver with TV remote support; run it second
+   ```
+
+   Without the second one, `lapcast onn` installs the original receiver, and you'll need a mouse to change its settings.
 3. Then:
 
    ```sh
@@ -94,6 +102,10 @@ On the laptop, press **Win+K** and pick the PC. Choose **Allow** on the PC the f
    - Custom > Display: set **Preferred refresh rate** to 60 Hz
    - General & Display: turn on **Remember sound**, then turn sound on from the round pencil button. The app starts muted.
    - Interface: turn off **Show floating status bar**
+
+**Using the remote:** the arrows move a white ring, and OK selects. For the pencil button, press Left from **Open Settings**. While a laptop is connected, the arrows and OK go to the laptop; press Back to open the receiver's settings.
+
+**Already have the original receiver?** Android can't update it to the remote version, because they're signed with different keys. Run `./receiver/build.sh`, then `./lapcast uninstall onn` and `./lapcast onn`. This clears its settings and list of allowed PCs, so do steps 4 and 5 again.
 
 On the laptop, press **Win+K** and pick the box. After the box restarts, run `./lapcast onn` again; it takes about 10 seconds.
 
@@ -155,6 +167,7 @@ flatpak run org.gnome.NetworkDisplays
 | Blurry on the PC | Windows picked a low resolution. Set 1920 x 1080 in Display settings |
 | Lag when casting from a Linux laptop | Use the [LapCast Linux Client](#casting-from-a-linux-laptop) |
 | No sound from a Linux laptop | Set the laptop's sound output to **LapCast** (or **Network-Displays**) while casting |
+| The remote can't select anything on the onn | Install the [version with TV remote support](#onn-4k-pro) |
 | No sound on the onn | Unmute from the pencil button, and pick the wireless display as the sound output in Windows |
 
 If your employer's policy blocks wireless displays, LapCast can't change that, and isn't meant to.
@@ -182,7 +195,7 @@ On the onn, finish with Developer options > **Revoke USB debugging authorization
 ## Credits
 
 - [AirShow](https://github.com/zitlem/AirShow) by zitlem, GPL-3.0. LapCast downloads it and edits its own local copy ([`lib/patch-airshow.py`](lib/patch-airshow.py)): the 60 Hz mode, and the title on the waiting screen.
-- [android-miracast](https://github.com/PanicTitan/android-miracast) by PanicTitan, Apache-2.0. Used unchanged.
+- [android-miracast](https://github.com/PanicTitan/android-miracast) by PanicTitan, Apache-2.0. Used unchanged, or with TV remote support added if you run `receiver/build.sh` ([`receiver/tv-remote.patch`](receiver/tv-remote.patch)).
 - [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. The LapCast Linux Client is a modified version of it, not made or endorsed by GNOME. It's built on your laptop from the original source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), changing the sending delay, name, app ID and icon, and adding each display's address to its background service for the applet.
 - [libcosmic](https://github.com/pop-os/libcosmic) by System76, MPL-2.0. The COSMIC applet is built with it.
 

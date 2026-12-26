@@ -1,0 +1,257 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 2232bd4..9eb4515 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -12,7 +12,7 @@ android {
+         minSdk = 23
+         targetSdk = 34
+         versionCode = 16
+-        versionName = "1.0.16"
++        versionName = "1.0.16-lapcast1"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/app/src/main/java/io/github/panictitan/miracast/MainActivity.kt b/app/src/main/java/io/github/panictitan/miracast/MainActivity.kt
+index 7b21511..afe984d 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/MainActivity.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/MainActivity.kt
+@@ -61,6 +61,7 @@ import androidx.core.view.WindowInsetsControllerCompat
+ import io.github.panictitan.miracast.miracast.UibcClient
+ import io.github.panictitan.miracast.prefs.SinkPreferences
+ import io.github.panictitan.miracast.service.MiracastForegroundService
++import io.github.panictitan.miracast.ui.RemoteFocus
+ import io.github.panictitan.miracast.ui.AppStrings
+ import io.github.panictitan.miracast.ui.CustomCommandStore
+ import io.github.panictitan.miracast.ui.FlowWrapLayout
+@@ -570,6 +571,7 @@ class MainActivity : AppCompatActivity() {
+         }
+ 
+         setContentView(rootLayout)
++        RemoteFocus.attach(window)
+         syncPermissionStatesToDashboard()
+         syncUiLayers()
+ 
+@@ -712,6 +714,12 @@ class MainActivity : AppCompatActivity() {
+         return super.dispatchTouchEvent(ev)
+     }
+ 
++    /** While a PC is connected its picture gets the keys, unless the settings are open. */
++    private fun remoteCanNavigate(): Boolean =
++        ::floatingToolbar.isInitialized && !imeOpen && (dashboardOpen || currentSessionState != "STREAMING")
++
++    private fun remoteLayer(): ViewGroup = if (dashboardOpen) dashboardView else rootLayout
++
+     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+         noteUserInteraction()
+         if (event.keyCode == KeyEvent.KEYCODE_M &&
+@@ -757,6 +765,13 @@ class MainActivity : AppCompatActivity() {
+             }
+         }
+ 
++        if (remoteCanNavigate() && RemoteFocus.isRemoteKey(event.keyCode)) {
++            floatingToolbar.keepOpen()
++            val selected = RemoteFocus.prepare(remoteLayer())
++            if (selected && event.action == KeyEvent.ACTION_DOWN) return true
++            return super.dispatchKeyEvent(event)
++        }
++
+         val svc = boundService
+         if (svc != null && currentSessionState == "STREAMING" && !dashboardOpen) {
+             if (currentPrefs.overrideVolumeButtons &&
+@@ -973,6 +988,8 @@ class MainActivity : AppCompatActivity() {
+             background = cardBg
+             setPadding(dp(28), dp(22), dp(28), dp(22))
+             isClickable = true
++            isFocusable = false
++            tag = RemoteFocus.SKIP
+             setOnClickListener {
+                 noteUserInteraction()
+                 if (imeOpen) closeSoftIme()
+@@ -1311,6 +1328,7 @@ class MainActivity : AppCompatActivity() {
+         val inputActive = (currentSessionState == "STREAMING" && !dashboardOpen)
+         val dashWasVisible = (dashboardView.visibility == View.VISIBLE)
+         dashboardView.visibility = if (dashboardOpen) View.VISIBLE else View.GONE
++        rootLayout.post { if (remoteCanNavigate() && !rootLayout.isInTouchMode) RemoteFocus.prepare(remoteLayer()) }
+         if (dashWasVisible != dashboardOpen) {
+             dashboardView.onDashboardVisibilityChanged(dashboardOpen)
+         }
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/ConnectionAccessControl.kt b/app/src/main/java/io/github/panictitan/miracast/ui/ConnectionAccessControl.kt
+index 493e725..9dc1d47 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/ConnectionAccessControl.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/ConnectionAccessControl.kt
+@@ -394,6 +394,7 @@ object ConnectionAccessDialog {
+             val maxW = minOf(context.dpPx(540), (context.resources.displayMetrics.widthPixels * 0.94f).toInt())
+             win.setLayout(maxW, LinearLayout.LayoutParams.WRAP_CONTENT)
+         }
++        RemoteFocus.attachDialog(dlg.window)
+         dlg.show()
+     }
+ 
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/CustomCommandManagerDialog.kt b/app/src/main/java/io/github/panictitan/miracast/ui/CustomCommandManagerDialog.kt
+index 79779ae..e92cb74 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/CustomCommandManagerDialog.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/CustomCommandManagerDialog.kt
+@@ -518,6 +518,7 @@ object CustomCommandManagerDialog {
+         val dialogW = (dm.widthPixels * 0.94f).toInt().coerceAtMost(context.dpPx(740))
+         val dialogH = (dm.heightPixels * 0.90f).toInt()
+         dlg.window?.setLayout(dialogW, dialogH)
++        RemoteFocus.attachDialog(dlg.window)
+         dlg.show()
+     }
+ }
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/FloatingToolbarView.kt b/app/src/main/java/io/github/panictitan/miracast/ui/FloatingToolbarView.kt
+index 82423b2..7930bb9 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/FloatingToolbarView.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/FloatingToolbarView.kt
+@@ -120,6 +120,8 @@ class FloatingToolbarView(
+                 LayoutParams(dpPx(8), dpPx(52), Gravity.CENTER_VERTICAL or Gravity.END)
+             )
+             setOnTouchListener(DragListener())
++            // for a TV remote; touches are handled above
++            setOnClickListener { if (expanded) collapse() else { expand(); focusFirstAction() } }
+             setOnHoverListener { _, ev ->
+                 val isMouseSrc = ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                     ev.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) ||
+@@ -346,6 +348,20 @@ class FloatingToolbarView(
+ 
+     fun isExpanded(): Boolean = expanded
+ 
++    /** For a TV remote: go straight to the opened menu's first button. */
++    private fun focusFirstAction() {
++        bar.post {
++            if (expanded) (0 until bar.childCount).map { bar.getChildAt(it) }
++                .firstOrNull { it.visibility == VISIBLE && it.isClickable }
++                ?.let { it.isFocusable = true; it.requestFocus() }
++        }
++    }
++
++    /** For a TV remote: don't close the menu while it's being used. */
++    fun keepOpen() {
++        if (expanded) scheduleAutoCollapse()
++    }
++
+     /** Briefly shows the handle at full opacity so the user can see where it is (e.g. when streaming starts). */
+     fun flashReveal(durationMs: Long = 3200L) {
+         revealed = true
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/NativeDashboardView.kt b/app/src/main/java/io/github/panictitan/miracast/ui/NativeDashboardView.kt
+index 3a60fd3..9949288 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/NativeDashboardView.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/NativeDashboardView.kt
+@@ -360,7 +360,7 @@ class NativeDashboardView(context: Context) : FrameLayout(context) {
+     init {
+         setBackgroundColor(UiTheme.screenBg)
+         isClickable = true
+-        isFocusable = true
++        isFocusable = false
+ 
+         outerScrollView = ScrollView(context).apply {
+             isVerticalScrollBarEnabled = true
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/RemoteFocus.kt b/app/src/main/java/io/github/panictitan/miracast/ui/RemoteFocus.kt
+new file mode 100644
+index 0000000..4362ee7
+--- /dev/null
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/RemoteFocus.kt
+@@ -0,0 +1,79 @@
++package io.github.panictitan.miracast.ui
++
++import android.graphics.Color
++import android.graphics.Rect
++import android.graphics.drawable.GradientDrawable
++import android.view.KeyEvent
++import android.view.View
++import android.view.ViewGroup
++import android.view.ViewTreeObserver
++import android.view.Window
++
++/**
++ * Added by LapCast: lets a TV remote use an interface that was made for touch.
++ * Makes whatever can be tapped selectable with the arrow keys, and draws a ring around the selection.
++ */
++internal object RemoteFocus {
++
++    fun isRemoteKey(code: Int): Boolean = when (code) {
++        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
++        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> true
++        else -> false
++    }
++
++    /** Call once per window: draws the ring, and follows scrolling and layout changes. */
++    fun attach(window: Window?) {
++        val decor = window?.decorView as? ViewGroup ?: return
++        val ring = GradientDrawable().apply {
++            setColor(Color.TRANSPARENT)
++            cornerRadius = decor.context.dpPx(14).toFloat()
++            setStroke(decor.context.dpPx(3), Color.WHITE)
++        }
++        decor.overlay.add(ring)
++        val gap = decor.context.dpPx(3)
++        val now = Rect()
++        val last = Rect()
++        decor.viewTreeObserver.addOnPreDrawListener(ViewTreeObserver.OnPreDrawListener {
++            val f = decor.findFocus()
++            if (f != null && f.isClickable && f.isShown && !decor.isInTouchMode && f.getGlobalVisibleRect(now)) {
++                now.inset(-gap, -gap)
++            } else {
++                now.setEmpty()
++            }
++            if (now != last) {
++                last.set(now)
++                ring.bounds = now
++                decor.invalidate()
++            }
++            true
++        })
++    }
++
++    /** The same for a pop-up, which has its own window. */
++    fun attachDialog(window: Window?) {
++        attach(window)
++        val decor = window?.decorView as? ViewGroup ?: return
++        decor.post { if (!decor.isInTouchMode) prepare(decor) }
++    }
++
++    /** Makes everything tappable under [root] selectable. Selects something if nothing is; true if it did. */
++    fun prepare(root: ViewGroup): Boolean {
++        val found = ArrayList<View>()
++        collect(root, found)
++        val current = root.findFocus()
++        if (current != null && current.isShown && (current in found || current.onCheckIsTextEditor())) return false
++        return found.firstOrNull()?.requestFocus() == true
++    }
++
++    private fun collect(v: View, out: MutableList<View>) {
++        if (v.visibility != View.VISIBLE) return
++        if (v.isClickable && v.isEnabled && v.hasOnClickListeners() && v.getTag() != SKIP) {
++            v.isFocusable = true
++            out.add(v)
++        }
++        if (v is ViewGroup) for (i in 0 until v.childCount) collect(v.getChildAt(i), out)
++    }
++
++    /** Tag for large containers that are only tappable to catch stray touches. */
++    const val SKIP = "remote-focus-skip"
++}
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/SettingsWidgets.kt b/app/src/main/java/io/github/panictitan/miracast/ui/SettingsWidgets.kt
+index fa58206..8300fa5 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/SettingsWidgets.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/SettingsWidgets.kt
+@@ -350,6 +350,7 @@ internal fun showChoiceDialog(
+         w.setLayout(min(context.dpPx(420), (screenW * 0.92f).toInt()), WindowManager.LayoutParams.WRAP_CONTENT)
+         w.setGravity(Gravity.CENTER)
+     }
++    RemoteFocus.attachDialog(dialog.window)
+     dialog.show()
+ }
+ 
+diff --git a/app/src/main/java/io/github/panictitan/miracast/ui/ShortcutDockCustomizerView.kt b/app/src/main/java/io/github/panictitan/miracast/ui/ShortcutDockCustomizerView.kt
+index 265a571..a91aa36 100644
+--- a/app/src/main/java/io/github/panictitan/miracast/ui/ShortcutDockCustomizerView.kt
++++ b/app/src/main/java/io/github/panictitan/miracast/ui/ShortcutDockCustomizerView.kt
+@@ -824,6 +824,7 @@ object ShortcutDockCustomizerDialog {
+         val dialogW = (dm.widthPixels * 0.94f).toInt().coerceAtMost(context.dpPx(720))
+         val dialogH = (dm.heightPixels * 0.88f).toInt()
+         dlg.window?.setLayout(dialogW, dialogH)
++        RemoteFocus.attachDialog(dlg.window)
+         dlg.show()
+     }
+ }
