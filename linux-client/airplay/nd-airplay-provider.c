@@ -16,6 +16,7 @@
 #include "nd-airplay-sink.h"
 
 #define FEATURE_SCREEN (1 << 7)
+#define FEATURE_FAIRPLAY_AUTH (1 << 14)  /* in the low half of "features", which is what is read */
 #define LAST_CLASSIC_VERSION 299
 #define LOOKUP_FIRST_RETRY_SECONDS 3
 #define LOOKUP_LAST_RETRY_SECONDS 60
@@ -60,9 +61,15 @@ can_mirror (const char *name, AvahiStringList *txt)
   guint64 feature_bits = features ? g_ascii_strtoull (features, NULL, 16) : 0;
   guint64 major = version ? g_ascii_strtoull (version, NULL, 10) : 0;
 
-  if (major == 0 || major > LAST_CLASSIC_VERSION)
+  if (major == 0)
     {
-      g_debug ("NdAirplayProvider: Leaving out \"%s\": AirPlay %s needs pairing", name, version ? version : "(unknown version)");
+      g_debug ("NdAirplayProvider: Leaving out \"%s\": it gives no AirPlay version", name);
+      return FALSE;
+    }
+  /* AirPlay 2 receivers pair, which LapCast does, unless they want FairPlay too (Apple TVs) */
+  if (major > LAST_CLASSIC_VERSION && (feature_bits & FEATURE_FAIRPLAY_AUTH))
+    {
+      g_debug ("NdAirplayProvider: Leaving out \"%s\": it wants FairPlay authentication", name);
       return FALSE;
     }
   if (!(feature_bits & FEATURE_SCREEN))

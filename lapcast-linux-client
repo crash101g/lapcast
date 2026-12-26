@@ -284,13 +284,13 @@ firewall_ready (GObject      *source_object,"""),
      ("  g_clear_handle_id (&self->retry_id, g_source_remove);\n",
       "  g_clear_handle_id (&self->retry_id, g_source_remove);\n  g_clear_pointer (&self->host, nd_p2p_host_stop);\n"))
 # cast to AirPlay receivers: see nd-airplay.c
-for f in ("nd-airplay.c", "nd-airplay.h", "nd-bplist.c", "nd-bplist.h", "nd-airplay-sink.c", "nd-airplay-sink.h",
-          "nd-airplay-provider.c", "nd-airplay-provider.h", "playfair"):
+for f in ("nd-airplay.c", "nd-airplay.h", "nd-bplist.c", "nd-bplist.h", "nd-hap.c", "nd-hap.h", "nd-airplay-sink.c",
+          "nd-airplay-sink.h", "nd-airplay-provider.c", "nd-airplay-provider.h", "playfair"):
     pathlib.Path(f).rename(f"src/{f}")
 edit("src/meson.build",
      ("enum_headers = files('nd-sink.h')\n",
       """# AirPlay, added by LapCast: see nd-airplay.c
-gnome_nd_common_sources += ['nd-airplay.c', 'nd-bplist.c', 'nd-airplay-sink.c']
+gnome_nd_common_sources += ['nd-airplay.c', 'nd-bplist.c', 'nd-hap.c', 'nd-airplay-sink.c']
 if not get_option('systemd_resolved')
   gnome_nd_common_sources += ['nd-airplay-provider.c']
 endif
@@ -700,7 +700,8 @@ if len(app) != 1:
     sys.exit("expected one gnome-network-displays module")
 app[0]["sources"] += [{"type": "file", "path": f} for f in ("rebrand.py", "nd-p2p-host.c", "nd-p2p-host.h", "lapcast.svg", "lapcast-symbolic.svg")]
 app[0]["sources"] += [{"type": "file", "path": f"nd-{f}"} for f in
-                      ("airplay.c", "airplay.h", "bplist.c", "bplist.h", "airplay-sink.c", "airplay-sink.h", "airplay-provider.c", "airplay-provider.h")]
+                      ("airplay.c", "airplay.h", "bplist.c", "bplist.h", "hap.c", "hap.h", "airplay-sink.c", "airplay-sink.h",
+                       "airplay-provider.c", "airplay-provider.h")]
 # UxPlay's FairPlay key code (GPL-3.0), from a pinned commit: see nd-airplay.c
 uxplay = "https://raw.githubusercontent.com/FDH2/UxPlay/026f9ba0a59d41002958e32f594c50d4be12c687/lib/playfair/"
 for f, sha in (("hand_garble.c", "cac6be5bb721e07d36d44577d112de63b40b8a12dd663495cd7cd600ab8743e4"),

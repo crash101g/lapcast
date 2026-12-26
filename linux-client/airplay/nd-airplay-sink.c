@@ -7,11 +7,17 @@
  * Sound: the laptop's sound, as GNOME Network Displays captures it, goes to the receiver as
  * 16-bit stereo at 44.1 kHz from a second branch of the pipeline.
  *
+ * Pairing: an AirPlay 2 TV wants the code it shows the first time. A dialog asks for it, on
+ * the main thread while the connecting thread waits; the keys then go in the app's data
+ * folder, so later casts need no code.
+ *
  * Colours: the picture is converted with BT.709 limited-range colours and the encoder
  * marks the stream that way, which is what the receivers decode with. A stream without
  * those marks can be decoded with the wrong colours.
  */
 
+#include <adwaita.h>
+#include <glib/gi18n.h>
 #include <gst/app/gstappsink.h>
 #include "gnome-network-displays-config.h"
 #include "nd-airplay.h"
@@ -494,6 +500,121 @@ start_pipeline (NdAirplaySink *self, GError **error)
   return TRUE;
 }
 
+/* --------------------------------------------------------------- the code */
+
+typedef struct
+{
+  GMutex        lock;
+  GCond         answered;
+  gboolean      done;
+  gchar        *code;
+  gchar        *receiver;
+  GCancellable *cancellable;
+  AdwDialog    *dialog;
+  GtkWidget    *entry;
+} CodeAsk;
+
+static void
+code_answer (CodeAsk *ask, const char *code)
+{
+  g_mutex_lock (&ask->lock);
+  if (!ask->done)
+    {
+      ask->code = g_strdup (code);
+      ask->done = TRUE;
+      g_cond_signal (&ask->answered);
+    }
+  g_mutex_unlock (&ask->lock);
+}
+
+static void
+code_response (AdwAlertDialog *dialog, const char *response, CodeAsk *ask)
+{
+  code_answer (ask, g_strcmp0 (response, "pair") == 0 ? gtk_editable_get_text (GTK_EDITABLE (ask->entry)) : NULL);
+}
+
+static void
+code_activate (GtkEntry *entry, CodeAsk *ask)
+{
+  code_answer (ask, gtk_editable_get_text (GTK_EDITABLE (entry)));
+  adw_dialog_force_close (ask->dialog);
+}
+
+/* On the main thread. The stream process isn't a GTK application, so GTK may not be up yet. */
+static gboolean
+code_show (gpointer data)
+{
+  CodeAsk *ask = data;
+  g_autofree gchar *body = NULL;
+
+  if (!gtk_is_initialized () && !gtk_init_check ())
+    {
+      code_answer (ask, NULL);
+      return G_SOURCE_REMOVE;
+    }
+  adw_init ();
+  body = g_strdup_printf (_("Type the code %s shows on its screen. LapCast keeps the keys, so this is only needed once."), ask->receiver);
+  ask->dialog = ADW_DIALOG (adw_alert_dialog_new (_("Pair with the TV"), body));
+  ask->entry = gtk_entry_new ();
+  gtk_entry_set_input_purpose (GTK_ENTRY (ask->entry), GTK_INPUT_PURPOSE_DIGITS);
+  gtk_entry_set_placeholder_text (GTK_ENTRY (ask->entry), _("Code"));
+  adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (ask->dialog), ask->entry);
+  adw_alert_dialog_add_responses (ADW_ALERT_DIALOG (ask->dialog), "cancel", _("_Cancel"), "pair", _("_Pair"), NULL);
+  adw_alert_dialog_set_response_appearance (ADW_ALERT_DIALOG (ask->dialog), "pair", ADW_RESPONSE_SUGGESTED);
+  adw_alert_dialog_set_default_response (ADW_ALERT_DIALOG (ask->dialog), "pair");
+  adw_alert_dialog_set_close_response (ADW_ALERT_DIALOG (ask->dialog), "cancel");
+  g_signal_connect (ask->dialog, "response", G_CALLBACK (code_response), ask);
+  g_signal_connect (ask->entry, "activate", G_CALLBACK (code_activate), ask);
+  g_object_ref (ask->dialog);
+  adw_dialog_present (ask->dialog, NULL);
+  gtk_widget_grab_focus (ask->entry);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+code_close (gpointer data)
+{
+  CodeAsk *ask = data;
+
+  if (ask->dialog)
+    {
+      g_signal_handlers_disconnect_by_data (ask->dialog, ask);
+      g_signal_handlers_disconnect_by_data (ask->entry, ask);
+      adw_dialog_force_close (ask->dialog);
+      g_object_unref (ask->dialog);
+    }
+  g_mutex_clear (&ask->lock);
+  g_cond_clear (&ask->answered);
+  g_free (ask->receiver);
+  g_free (ask->code);
+  g_free (ask);
+  return G_SOURCE_REMOVE;
+}
+
+/* In the connecting thread: shows the dialog and waits for it, or for the cast to be stopped. */
+static gchar *
+ask_code (const char *receiver, gpointer data)
+{
+  CodeAsk *ask = g_new0 (CodeAsk, 1);
+  gchar *code;
+
+  g_mutex_init (&ask->lock);
+  g_cond_init (&ask->answered);
+  ask->receiver = g_strdup (receiver);
+  ask->cancellable = data;
+  g_main_context_invoke (NULL, code_show, ask);
+
+  g_mutex_lock (&ask->lock);
+  while (!ask->done && !g_cancellable_is_cancelled (ask->cancellable))
+    g_cond_wait_until (&ask->answered, &ask->lock, g_get_monotonic_time () + G_USEC_PER_SEC / 4);
+  code = g_steal_pointer (&ask->code);
+  ask->done = TRUE;
+  g_mutex_unlock (&ask->lock);
+
+  g_main_context_invoke (NULL, code_close, ask);
+  return code;
+}
+
 /* --------------------------------------------------------------- sessions */
 
 static void
@@ -501,7 +622,8 @@ connect_thread (GTask *task, gpointer source, gpointer data, GCancellable *cance
 {
   NdAirplaySink *self = source;
   GError *error = NULL;
-  NdAirplay *session = nd_airplay_connect (self->ip, self->port, &error);
+  g_autofree gchar *keys_dir = g_build_filename (g_get_user_data_dir (), "lapcast", "airplay-keys", NULL);
+  NdAirplay *session = nd_airplay_connect (self->ip, self->port, keys_dir, ask_code, cancellable, &error);
 
   if (session)
     g_task_return_pointer (task, session, (GDestroyNotify) nd_airplay_close);
