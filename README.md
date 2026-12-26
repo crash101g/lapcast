@@ -1,17 +1,23 @@
-![LapCast: a wireless second monitor for Windows 11, from screens you already own](docs/hero.png)
+![LapCast: a wireless second screen for Windows and Linux laptops, from screens you already own](docs/hero.png)
 
 # LapCast
 
 **Your laptop deserves a second screen. You probably already own one.**
 
-**Like Apple Sidecar, but for a Windows 11 laptop, using a Linux PC or TV box as the second screen.**
+**Like Apple Sidecar, but for Windows 11 and Linux laptops, using the screens already in your home.**
 
-LapCast turns a Linux PC or an onn 4K Pro streaming box into a wireless second monitor for a Windows 11 laptop. Press **Win+K**, pick a screen, and carry on working. It's a real extended desktop with sound, not a shared browser tab.
+LapCast puts your laptop's screen on a Linux PC, an onn 4K Pro streaming box or an AirPlay TV, over Wi-Fi. On a Windows 11 laptop, press **Win+K**, pick a screen, and carry on working on a real extended desktop with sound. On a Linux laptop, pick a screen from a panel button or an app and cast to it, including Samsung TVs and UxPlay receivers over AirPlay.
 
-- **Nothing to install on the laptop.** It uses the wireless display feature built into Windows, with no admin rights needed.
-- **A true second monitor.** Extend or Duplicate with Win+P, at 1080p and 60 Hz, with audio.
-- **No new hardware.** No dongle, cable or capture card.
-- **One command each.** `lapcast pc` or `lapcast onn`, or click the LapCast icon on either device.
+| From | To | What you get |
+|---|---|---|
+| **Windows 11 laptop** | A Linux PC or an onn 4K Pro | A true second monitor with Win+K: Extend or Duplicate, 1080p at 60 Hz, sound. Nothing to install on the laptop |
+| **Linux laptop** | A Linux PC or an onn 4K Pro | Your screen and sound, with low delay, from a COSMIC panel button or an app window |
+| **Linux laptop** | AirPlay TVs and receivers: Samsung TVs, UxPlay, and Fire TVs (not tested yet) | Your screen and sound over AirPlay and AirPlay 2. A TV that asks for a code pairs once, then remembers your laptop |
+
+- **No new hardware.** No dongle, cable or capture card: just the PC, TV box or TV you already have.
+- **Nothing to install on a Windows laptop.** It uses the wireless display feature built into Windows, with no admin rights needed.
+- **One command each.** `lapcast pc` or `lapcast onn` to receive, or click the LapCast icon on either device. `./lapcast-linux-client build` sets up casting from a Linux laptop.
+- **Your whole screen, not a browser tab.** Everything on the laptop's screen goes, with its sound.
 - **Reversible.** No root, no flashing. `lapcast uninstall --dry-run` shows what will be removed before you commit.
 
 ## See it
@@ -26,12 +32,15 @@ LapCast turns a Linux PC or an onn 4K Pro streaming box into a wireless second m
 
 ## What LapCast adds
 
-The hard work is done by two excellent open-source receivers: **[AirShow](https://github.com/zitlem/AirShow)** on Linux and **[android-miracast](https://github.com/PanicTitan/android-miracast)** on Android. LapCast makes them easy to live with:
+Receiving is done by two excellent open-source receivers: **[AirShow](https://github.com/zitlem/AirShow)** on Linux and **[android-miracast](https://github.com/PanicTitan/android-miracast)** on Android. Casting from Linux is built on **[GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays)**. LapCast makes them easy to live with, and adds what they lack:
 
-- **Smoother video on Linux.** Staying visible in Win+K takes the PC's Wi-Fi off its channel for half of every second. LapCast pauses that while you're connected. In our test, average Wi-Fi delay dropped from about 23 ms to under 3 ms.
-- **1080p at 60 Hz on Linux.** AirShow 0.3.0 offers 1080p at up to 50 Hz. LapCast adjusts its own unpacked copy to offer 60.
+- **Smoother video on a Linux PC.** Staying visible in Win+K takes the PC's Wi-Fi off its channel for half of every second. LapCast pauses that while you're connected. In our test, average Wi-Fi delay dropped from about 23 ms to under 3 ms.
+- **1080p at 60 Hz on a Linux PC.** AirShow 0.3.0 offers 1080p at up to 50 Hz. LapCast adjusts its own unpacked copy to offer 60.
 - **A TV icon.** The Android receiver is made for tablets and has no Google TV tile. LapCast adds one, with no permissions.
 - **TV remote support.** The receiver's buttons only respond to touch. LapCast's optional build lets you use them with the remote.
+- **Low-delay casting from Linux.** The LapCast Linux Client is GNOME Network Displays with its 500 ms sending delay cut to 100 ms, plus a COSMIC panel applet to pick a screen and cast from the top bar.
+- **Reliable casting to the onn from Linux.** Left alone, the onn's Wi-Fi Direct link drops partway through. The client makes the laptop host the link instead.
+- **AirPlay from Linux, written from scratch.** The client casts to AirPlay receivers such as UxPlay, and to AirPlay 2 TVs such as Samsung's, with the TV's own pairing code the first time. The pairing and encryption are LapCast's own code ([`linux-client/airplay`](linux-client/airplay)).
 - **Checked downloads.** Both receivers are pinned to a known checksum. Anything else is refused.
 - **Plain-English checks.** `lapcast check` tells you what's ready and what to fix.
 
@@ -46,13 +55,27 @@ The hard work is done by two excellent open-source receivers: **[AirShow](https:
 | Sound | Yes | Yes |
 | Disconnects and reconnects | Yes | Yes |
 
-That's one PC, one box and one Windows 11 laptop. Other hardware may work but hasn't been tried. If you test some, please open an issue and say how it went.
+Casting from a Linux laptop (Ubuntu with COSMIC):
+
+| To | Screen | Sound | How |
+|---|---|---|---|
+| A Linux PC running `lapcast pc` | Yes, mirrored | Not checked | Miracast |
+| onn 4K Pro | Yes, mirrored | Yes | Miracast |
+| UxPlay 1.73 and 1.74 on Linux PCs | Yes, mirrored | Yes | AirPlay |
+| Samsung Q70 TV | Yes, mirrored | Yes | AirPlay 2, paired with the TV's code once |
+| Fire TVs | Not tested yet | Not tested yet | AirPlay 2 |
+
+From Linux, COSMIC can only mirror, not extend, and lip sync hasn't been measured.
+
+That's one PC, one box, one Samsung TV, one Windows 11 laptop and one Linux laptop. Other hardware may work but hasn't been tried. If you test some, please open an issue and say how it went.
 
 ## Roadmap
 
 - **More Android devices, especially tablets.** The Android receiver LapCast uses was made with tablets in mind, so this could work, but LapCast has only been tested with the onn 4K Pro. It will depend on the model: the tablet needs Android 6 or later, Wi-Fi Direct, and software that lets it receive wireless displays, which some manufacturers may block.
 
-**Not planned: Amazon Fire TV.** Wireless display is already built in, so it doesn't need LapCast. On the Fire TV, open **Enable display mirroring**, then press **Win+K** on the laptop and pick it. We used this with a Fire TV Stick 4K; menus and support can vary by model.
+- **Extending the desktop from Linux**, so the TV or PC becomes a second display instead of a copy of the laptop's screen.
+
+**Not planned: Windows to an Amazon Fire TV.** Wireless display is already built in, so it doesn't need LapCast. On the Fire TV, open **Enable display mirroring**, then press **Win+K** on the laptop and pick it. We used this with a Fire TV Stick 4K; menus and support can vary by model.
 
 Tried it on a tablet? Please open an issue with the model, Android version and what happened.
 
