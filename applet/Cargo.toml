@@ -1,0 +1,25 @@
+[package]
+name = "lapcast-applet"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "COSMIC panel applet for casting to LapCast"
+repository = "https://github.com/crash101g/lapcast"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+default-features = false
+features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "wayland", "winit"]
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# As in System76's own cosmic-applets
+[patch."https://github.com/smithay/client-toolkit.git"]
+sctk = { package = "smithay-client-toolkit", version = "0.20.0" }

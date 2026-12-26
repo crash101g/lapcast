@@ -99,40 +99,38 @@ On the laptop, press **Win+K** and pick the box. After the box restarts, run `./
 
 ### Casting from a Linux laptop
 
-A Linux laptop can cast to `lapcast pc` too. **[Step-by-step instructions](docs/linux-laptop.md)** cover setup, sound and fixes. Choose either sender:
+A Linux laptop can cast to `lapcast pc` too. Pick the row that matches your desktop, then follow the **[step-by-step instructions](docs/linux-laptop.md)**.
 
-| | GNOME Network Displays | LapCast Express |
+| Your desktop | Use | What you get |
 |---|---|---|
-| What it is | The normal app, from Flathub | The same app, rebuilt on your laptop to wait less before sending |
-| Built-in sending delay | 500 ms | 100 ms, or 50 to 500 if you choose |
-| Setup | Quick download | Downloads a few GB of build tools and compiles |
-| Best for | Trying it out, and the steadiest picture | Possibly less lag, with more risk of stutter |
-| Status | Mirroring works from Ubuntu with the COSMIC desktop | New: the full build and the improvement haven't been tested yet |
+| **Pop!_OS or Ubuntu with COSMIC** | LapCast applet | A panel button with a drop-down: pick a screen, cast, stop |
+| **Ubuntu with its normal desktop (GNOME)** | LapCast Linux Client | An app window, with the same low delay |
+| **Either, without building anything** | GNOME Network Displays | The original app from Flathub, with more lag |
 
-**Start with the normal app.** If it works but lags, try Express. You can keep both, but only open one at a time.
+**COSMIC applet or LapCast Linux Client.** One command builds the client, and on COSMIC the applet too:
 
 ```sh
-# GNOME Network Displays
+sudo apt install git flatpak flatpak-builder python3 appstream appstream-compose
+sudo apt install rustup build-essential pkg-config libxkbcommon-dev && rustup default stable   # COSMIC only
+git clone https://github.com/crash101g/lapcast
+cd lapcast
+./lapcast-linux-client build
+```
+
+On COSMIC, then add **LapCast** in Settings > Desktop > Panel > Configure panel applets. On other desktops, open **LapCast Linux Client** from your apps.
+
+**GNOME Network Displays:**
+
+```sh
+sudo apt install flatpak
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user flathub org.gnome.NetworkDisplays
 flatpak run org.gnome.NetworkDisplays
 ```
 
-```sh
-# LapCast Express
-sudo apt install flatpak flatpak-builder git python3 appstream appstream-compose
-git clone https://github.com/crash101g/lapcast
-cd lapcast
-./lapcast-express build
-./lapcast-express run
-```
-
-With either one, start `./lapcast pc` on the receiving PC, choose the screen to share on the laptop, pick the PC, and choose **Allow** on the PC. For sound, set the laptop's sound output to **Network-Displays**.
-
-- **If Express stutters**, build it again with a longer delay: `./lapcast-express build --delay 200`.
-- **Some lag will remain.** Encoding, Wi-Fi and the receiver's own 100 ms buffer all add to it. Both senders run at 30 Hz.
-- **Extending** needs a desktop that can share a virtual screen. COSMIC 1.12 can't, so it mirrors.
-- **To remove Express**, run `./lapcast-express remove`. The normal app stays.
+- **Tested so far:** mirroring from Ubuntu with COSMIC, using GNOME Network Displays and an earlier version of the client. The applet is new, and Ubuntu's normal desktop hasn't been tried. Please open an issue to say how it goes.
+- **Delay:** the client waits 100 ms before sending, and the original 500 ms. If it stutters, use `./lapcast-linux-client build --delay 200`. Some lag always remains.
+- **Extending** needs a desktop that can share a virtual screen. COSMIC 1.12 can't, so it mirrors. GNOME should offer one.
 
 ## Commands
 
@@ -145,7 +143,7 @@ With either one, start `./lapcast pc` on the receiving PC, choose the screen to 
 | `lapcast logs [pc\|onn]` | Recent log lines |
 | `lapcast launcher` | Add LapCast to the app list |
 | `lapcast uninstall [pc\|onn] [--dry-run]` | Undo it all |
-| `lapcast-express check\|build\|run\|remove` | The low-delay sender, used on a Linux laptop |
+| `lapcast-linux-client check\|build\|run\|applet\|remove` | The client and COSMIC applet for casting from a Linux laptop |
 
 ## Troubleshooting
 
@@ -155,8 +153,8 @@ With either one, start `./lapcast pc` on the receiving PC, choose the screen to 
 | The PC isn't listed | `./lapcast check`, then `./lapcast logs pc` |
 | The onn isn't listed | `./lapcast onn`. The TV should say "Ready for Windows Win + K" |
 | Blurry on the PC | Windows picked a low resolution. Set 1920 x 1080 in Display settings |
-| Lag when casting from a Linux laptop | Try [LapCast Express](#casting-from-a-linux-laptop) |
-| No sound from a Linux laptop | Set the laptop's sound output to **Network-Displays** while casting |
+| Lag when casting from a Linux laptop | Use the [LapCast Linux Client](#casting-from-a-linux-laptop) |
+| No sound from a Linux laptop | Set the laptop's sound output to **LapCast** (or **Network-Displays**) while casting |
 | No sound on the onn | Unmute from the pencil button, and pick the wireless display as the sound output in Windows |
 
 If your employer's policy blocks wireless displays, LapCast can't change that, and isn't meant to.
@@ -185,12 +183,13 @@ On the onn, finish with Developer options > **Revoke USB debugging authorization
 
 - [AirShow](https://github.com/zitlem/AirShow) by zitlem, GPL-3.0. LapCast downloads it and edits its own local copy ([`lib/patch-airshow.py`](lib/patch-airshow.py)): the 60 Hz mode, and the title on the waiting screen.
 - [android-miracast](https://github.com/PanicTitan/android-miracast) by PanicTitan, Apache-2.0. Used unchanged.
-- [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. LapCast Express downloads its source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), then changes one line: the sending delay.
+- [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. The LapCast Linux Client is a modified version of it, not made or endorsed by GNOME. It's built on your laptop from the original source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), changing the sending delay, name, app ID and icon, and adding each display's address to its background service for the applet.
+- [libcosmic](https://github.com/pop-os/libcosmic) by System76, MPL-2.0. The COSMIC applet is built with it.
 
 This repository contains none of these programs. Please don't redistribute the edited AirShow copy: it bundles a Google Cast key with no licence of its own, and GPL-3.0 has source-sharing terms.
 
 ## License
 
-LapCast's own scripts, shortcut app and artwork are under the [MIT License](LICENSE). AirShow, android-miracast and GNOME Network Displays aren't part of this repository and keep their own licences.
+LapCast's own scripts, shortcut app, COSMIC applet code and artwork are under the [MIT License](LICENSE). AirShow, android-miracast and GNOME Network Displays aren't part of this repository and keep their own licences.
 
 LapCast is a personal project. It isn't affiliated with Apple, Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).

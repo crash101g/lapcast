@@ -1,0 +1,242 @@
+#!/bin/bash
+# LapCast Linux Client: cast a Linux laptop's screen to LapCast.
+# Run this on the laptop you're casting FROM. On COSMIC it also builds the panel applet in applet/.
+#
+# The client is GNOME Network Displays 0.99.0 (GPL-3.0), built here from the source and recipe
+# Flathub uses, with three changes: its name, ID and icon, so it sits beside the original; a
+# shorter wait before sending (the original holds everything for a fixed 500 ms); and its
+# background service also reports each display's address, which the applet needs.
+set -u
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+APP=io.github.crash101g.LapCastClient
+ORIGINAL=org.gnome.NetworkDisplays
+RECIPE_URL=https://github.com/flathub/org.gnome.NetworkDisplays.git
+RECIPE_COMMIT=4112cfea1a68c028fdf5fd88c2c0bf158cdee1e7   # Flathub's 0.99.0 recipe; it pins the source checksums
+FLATHUB=https://dl.flathub.org/repo/flathub.flatpakrepo
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
+WORK=$CACHE/lapcast-linux-client
+SHARE=${XDG_DATA_HOME:-$HOME/.local/share}
+APPLET=$APP.Applet
+APPLET_BIN=$HOME/.local/bin/lapcast-applet
+APPLET_ENTRY=$SHARE/applications/$APPLET.desktop
+APPLET_ICON=$SHARE/icons/hicolor/scalable/apps/$APPLET-symbolic.svg
+RUST_MIN=1.93  # needed by libcosmic, COSMIC's toolkit
+OLD_LAUNCHER=$SHARE/applications/lapcast-express.desktop  # from LapCast Express, this tool's first version
+DEFAULT_DELAY=100
+APT="sudo apt install flatpak flatpak-builder git python3 appstream appstream-compose"
+
+usage() { cat <<H
+lapcast-linux-client - cast this Linux laptop to LapCast
+
+  lapcast-linux-client check               See what's ready. Changes nothing.
+  lapcast-linux-client build [--delay MS]  Build and install the client, and on COSMIC the applet.
+                                           MS is 50 to 500 (default $DEFAULT_DELAY)
+  lapcast-linux-client run                 Open the client
+  lapcast-linux-client applet              Build and install only the COSMIC applet
+  lapcast-linux-client remove              Remove the client and the applet
+
+If the picture or sound breaks up, build again with a longer delay, such as --delay 200.
+H
+}
+say() { echo "$*"; }
+die() { echo "lapcast-linux-client: $*" >&2; exit 1; }
+row() { printf '  %-5s %s\n' "$1" "$2"; }
+
+built() { flatpak info --user "$APP" >/dev/null 2>&1; }
+express() { flatpak info --user "$ORIGINAL//lapcast" >/dev/null 2>&1; }
+missing() { local c; for c in flatpak flatpak-builder git python3 appstreamcli; do command -v "$c" >/dev/null || printf '%s ' "$c"; done; }
+running() { flatpak ps --columns=application 2>/dev/null | grep -qx "$1"; }
+
+# --- the client ----------------------------------------------------------
+write_rebrand() { cat > "$1" <<'PY'
+"""Run in the app's source folder: rebrand.py <new app ID> <delay in ms>. Stops if anything isn't as expected."""
+import pathlib, re, sys
+new, delay = sys.argv[1], int(sys.argv[2])
+old, name = "org.gnome.NetworkDisplays", "LapCast Linux Client"
+
+def edit(path, *pairs):
+    p = pathlib.Path(path)
+    s = p.read_text()
+    for a, b in pairs:
+        if s.count(a) != 1:
+            sys.exit(f"{path}: expected once, found {s.count(a)}: {a}")
+        s = s.replace(a, b)
+    p.write_text(s)
+
+latency = "gst_pipeline_set_latency (GST_PIPELINE (pipeline), %d * GST_MSECOND);"
+edit("src/wfd/wfd-media-factory.c", (latency % 500, latency % delay))
+edit("src/app/main.c", ('_("GNOME Network Displays")', f'"{name}"'))
+edit("src/nd-window.ui", ('translatable="yes">Network Displays<', f">{name}<"))
+# the name of the sound output
+edit("src/app/nd-window.c", ('nd_pulseaudio_new ("GNOME Network Displays", "gnome-network-displays")', 'nd_pulseaudio_new ("LapCast", "client")'))
+edit("src/stream/nd-stream.c", ("nd_pulseaudio_new (name, uuid)", 'nd_pulseaudio_new ("LapCast", "client")'))
+edit("src/nd-pulseaudio.c", ('#define ND_PA_SINK "gnome_network_displays"', '#define ND_PA_SINK "lapcast"'))
+# tell the applet each display's address
+known = '"protocol", g_variant_new ("u", protocol));\n'
+edit("src/nd-manager.c", (known, known + """
+  g_autofree gchar *uri = nd_sink_to_uri (sink);
+  if (uri)
+    g_variant_builder_add (sink_builder, "{sv}", "uri", g_variant_new ("s", uri));
+"""))
+edit(f"data/{old}.desktop.in", ("Name=GNOME Network Displays", f"Name={name}\nComment=Cast this screen to LapCast\nKeywords=miracast;wireless;display;cast;"))
+
+meta = pathlib.Path(f"data/{old}.metainfo.xml.in")
+edit(meta, ("<name>GNOME Network Displays</name>", f"<name>{name}</name>"),
+     ("Screencasting for GNOME", "Cast this screen to LapCast"),
+     ("GNOME Network Displays allows you to cast your desktop to a remote display.",
+      f"{name} casts your desktop to a remote display. It is a modified version of GNOME Network Displays."))
+s = meta.read_text()
+home = "https://github.com/crash101g/lapcast"
+s = re.sub(r'(<url type="(?:homepage|vcs-browser)">)[^<]*', rf"\g<1>{home}", s)
+s = re.sub(r'(<url type="bugtracker">)[^<]*', rf"\g<1>{home}/issues", s)
+s = re.sub(r'\t<url type="translate">.*?</url>\n|\t<screenshots>.*?</screenshots>\n|\t<update_contact>.*?</update_contact>\n', "", s, flags=re.S)
+meta.write_text(s)
+
+# the app ID, in file contents and then in file names
+files = [p for d in ("src", "data") for p in pathlib.Path(d).rglob("*") if p.is_file()] + [pathlib.Path("po/POTFILES.in")]
+for p in files:
+    b = p.read_bytes()
+    c = b.replace(old.encode(), new.encode()).replace(b"/" + old.replace(".", "/").encode(), b"/" + new.replace(".", "/").encode())
+    if c != b:
+        p.write_bytes(c)
+for p in files:
+    if old in p.name:
+        p.rename(p.with_name(p.name.replace(old, new)))
+icons = pathlib.Path("data/icons/hicolor")
+for f in (icons / f"scalable/apps/{new}.svg", icons / f"symbolic/apps/{new}-symbolic.svg"):
+    if not f.is_file():
+        sys.exit(f"{f}: missing")
+    f.write_bytes(pathlib.Path("lapcast-symbolic.svg" if "symbolic" in f.name else "lapcast.svg").read_bytes())
+PY
+}
+write_icon() { cat > "$1" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f6bff"/><stop offset="1" stop-color="#7a3cff"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"><path d="M112 206v-38a26 26 0 0 1 26-26h236a26 26 0 0 1 26 26v164a26 26 0 0 1-26 26H280"/><path d="M112 262a96 96 0 0 1 96 96"/><path d="M112 310a48 48 0 0 1 48 48"/></g><circle cx="118" cy="354" r="15" fill="#fff"/></svg>
+SVG
+}
+write_symbolic() { cat > "$1" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#232323" d="M2.5 2A1.5 1.5 0 0 0 1 3.500V5.500H2.500V3.500H13.500V12.500H9V14H13.500A1.500 1.500 0 0 0 15 12.500V3.500A1.500 1.500 0 0 0 13.500 2ZM1 7V8.500A5.500 5.500 0 0 1 6.500 14H8A7 7 0 0 0 1 7ZM1 10V11.500A2.500 2.500 0 0 1 3.500 14H5A4 4 0 0 0 1 10ZM1 12.700V14H2.300A1.300 1.300 0 0 0 1 12.700Z"/></svg>
+SVG
+}
+prepare() { # delay: fetch the pinned recipe and add our changes to it
+  local r=$WORK/recipe
+  mkdir -p "$r" || die "can't write to $WORK"
+  if [ "$(git -C "$r" rev-parse -q --verify HEAD 2>/dev/null)" != "$RECIPE_COMMIT" ] || [ ! -e "$r/shared-modules/.git" ]; then
+    say "Getting the build recipe..."
+    rm -rf "$r"; mkdir -p "$r"
+    { git -C "$r" init -q && git -C "$r" remote add origin "$RECIPE_URL" &&
+      git -C "$r" fetch -q --depth 1 origin "$RECIPE_COMMIT" && git -C "$r" checkout -q FETCH_HEAD &&
+      git -C "$r" submodule -q update --init --depth 1; } || die "couldn't get the build recipe from Flathub's GitHub page"
+  fi
+  write_rebrand "$r/rebrand.py" && write_icon "$r/lapcast.svg" && write_symbolic "$r/lapcast-symbolic.svg" || die "can't write to $r"
+  python3 -I - "$r/$ORIGINAL.json" "$r/lapcast.json" "$APP" "$1" <<'PY' || die "the build recipe isn't what was expected"
+import json, sys
+src, dst, app_id, delay = sys.argv[1:]
+m = json.load(open(src))
+m["app-id"], m["branch"] = app_id, "stable"
+app = [x for x in m["modules"] if isinstance(x, dict) and x.get("name") == "gnome-network-displays"]
+if len(app) != 1:
+    sys.exit("expected one gnome-network-displays module")
+app[0]["sources"] += [{"type": "file", "path": f} for f in ("rebrand.py", "lapcast.svg", "lapcast-symbolic.svg")]
+app[0]["sources"].append({"type": "shell", "commands": [f"python3 rebrand.py {app_id} {int(delay)}"]})
+json.dump(m, open(dst, "w"), indent=2)
+PY
+}
+
+# --- the COSMIC applet ---------------------------------------------------
+on_cosmic() { command -v cosmic-panel >/dev/null; }
+applet_needs() { # what's missing for building the applet, or nothing
+  [ -f "$ROOT/applet/Cargo.lock" ] || { echo "the applet folder isn't beside this script. Get the whole project: git clone https://github.com/crash101g/lapcast"; return; }
+  { command -v cc && command -v pkg-config && pkg-config --exists xkbcommon; } >/dev/null 2>&1 ||
+    { echo "build tools are missing. Run: sudo apt install build-essential pkg-config libxkbcommon-dev"; return; }
+  local v; v=$(rustc --version 2>/dev/null | awk '{print $2}')
+  if ! command -v cargo >/dev/null || [ "$(printf '%s\n' "$RUST_MIN" "${v:-0}" | sort -V | head -1)" != "$RUST_MIN" ]; then
+    echo "Rust $RUST_MIN or newer is needed (found: ${v:-none}). Run: sudo apt install rustup && rustup default stable"
+  fi
+}
+applet() {
+  local why; why=$(applet_needs); [ -z "$why" ] || { echo "$why"; return 1; }
+  say "Building the COSMIC applet. The first time takes a few minutes..."
+  CARGO_TARGET_DIR=$WORK/applet cargo build --release --locked --manifest-path "$ROOT/applet/Cargo.toml" || { echo "the applet didn't build; the messages above say why"; return 1; }
+  mkdir -p "${APPLET_BIN%/*}" "${APPLET_ENTRY%/*}" "${APPLET_ICON%/*}" &&
+    install -m 755 "$WORK/applet/release/lapcast-applet" "$APPLET_BIN.new" && mv "$APPLET_BIN.new" "$APPLET_BIN" &&
+    cp "$ROOT/applet/icons/idle-symbolic.svg" "$APPLET_ICON" || { echo "couldn't install the applet"; return 1; }
+  cat > "$APPLET_ENTRY" <<D
+[Desktop Entry]
+Type=Application
+Name=LapCast
+Comment=Cast this screen to LapCast
+Exec=$APPLET_BIN
+Icon=$APPLET-symbolic
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Applet;cast;display;miracast;
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=End
+D
+  rm -f "$SHARE/applications/$APP.Panel.desktop" "$SHARE/icons/hicolor/scalable/apps/$APP.Panel-symbolic.svg"  # from an early version
+  say "Installed the applet. To put it in the top right corner: Settings > Desktop > Panel > Configure panel"
+  say "applets > Add applet > LapCast, then drag it to the end section. If it isn't listed, or you're updating"
+  say "it, log out and back in."
+}
+
+# --- commands ------------------------------------------------------------
+cmd_check() {
+  local m; m=$(missing)
+  if [ -z "$m" ]; then row ok "build tools are installed"; else row FIX "missing: $m- run: $APT"; fi
+  if built; then row ok "the client is installed ($(cat "$WORK/delay" 2>/dev/null || echo '?') ms)"; else row note "not built yet: lapcast-linux-client build"; fi
+  if ! on_cosmic; then row note "this isn't COSMIC, so there's no applet: open the client from your apps"
+  elif [ -x "$APPLET_BIN" ] && [ -f "$APPLET_ENTRY" ]; then row ok "the COSMIC applet is installed"
+  else local w; w=$(applet_needs); row note "the COSMIC applet isn't installed${w:+: $w}"; fi
+  if express; then row note "LapCast Express is still installed; 'build' replaces it"; fi
+  if running $APP; then row on "the client is open or casting"; else row off "not casting"; fi
+  [ -z "$m" ]
+}
+cmd_build() {
+  local delay=$DEFAULT_DELAY m
+  while [ $# -gt 0 ]; do case $1 in
+    --delay) [ $# -ge 2 ] || die "--delay needs a number of milliseconds"; delay=$2; shift 2 ;;
+    *) die "unknown option for build: $1" ;;
+  esac; done
+  [[ $delay =~ ^[1-9][0-9]{1,2}$ ]] && [ "$delay" -ge 50 ] && [ "$delay" -le 500 ] || die "the delay must be a whole number from 50 to 500"
+  [ "$(id -u)" != 0 ] || die "run this as yourself, not with sudo"
+  m=$(missing); [ -z "$m" ] || die "missing: $m- run: $APT"
+  running $APP && die "the client is open or casting. Close it, or stop casting in the applet, and try again"
+  express && running $ORIGINAL && die "LapCast Express or GNOME Network Displays is open. Close it and try again"
+  [ -d "$CACHE/lapcast-express" ] && [ ! -e "$WORK" ] && mv "$CACHE/lapcast-express" "$WORK"  # reuse its downloads
+  prepare "$delay"
+  flatpak remote-add --user --if-not-exists flathub "$FLATHUB" || die "couldn't add Flathub"
+  say "Building with a $delay ms delay. The first time downloads GNOME's build tools (a few GB); later builds reuse them."
+  (cd "$WORK/recipe" && flatpak-builder --user --install --force-clean --install-deps-from=flathub \
+    --state-dir="$WORK/state" "$WORK/build" lapcast.json) || die "the build failed; the messages above say why"
+  echo "$delay" > "$WORK/delay"
+  if express; then flatpak uninstall --user -y "$ORIGINAL//lapcast" && say "Removed LapCast Express, which this replaces."; fi
+  rm -f "$OLD_LAUNCHER"
+  say "Done. Open LapCast Linux Client from your apps, or run: lapcast-linux-client run"
+  if on_cosmic; then applet || say "The client works without the applet. To try the applet again: lapcast-linux-client applet"; fi
+}
+cmd_run() {
+  built || die "it isn't built yet. Run: lapcast-linux-client build"
+  running $ORIGINAL && die "GNOME Network Displays is open, and only one can cast at a time. Close it first"
+  exec flatpak run --user $APP
+}
+cmd_applet() {
+  on_cosmic || die "the applet needs the COSMIC desktop"
+  built || die "build the client first: lapcast-linux-client build"
+  applet || exit 1
+}
+cmd_remove() {
+  running $APP && die "the client is open or casting. Close it, or stop casting in the applet, and try again"
+  if built; then flatpak uninstall --user -y "$APP" || die "couldn't remove it"; fi
+  rm -rf "$WORK"; rm -f "$APPLET_BIN" "$APPLET_ENTRY" "$APPLET_ICON"
+  say "Removed. If LapCast is still in your panel, take it out in Settings > Desktop > Panel."
+  say "To also clear build tools nothing else uses: flatpak uninstall --user --unused"
+}
+
+c=${1:-}; shift || true
+case $c in
+  check) cmd_check ;; build) cmd_build "$@" ;; run) cmd_run ;; applet) cmd_applet ;; remove) cmd_remove ;;
+  -h|--help|help) usage ;; '') usage; exit 2 ;;
+  *) echo "lapcast-linux-client: unknown command: $c" >&2; usage >&2; exit 2 ;;
+esac
