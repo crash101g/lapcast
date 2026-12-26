@@ -41,6 +41,8 @@ If you already have Rust from rustup.rs, leave out `rustup` and run `rustup upda
 
 The icon's screen fills in while you're casting. To finish, click it and choose **Stop casting**.
 
+To close the applet, click it and choose **Quit**. It leaves the panel and stops running, along with any cast. It comes back in the same place the next time you log in, or straight away if you open **LapCast Panel Icon** from your apps. To remove it for good, take it out in Settings instead.
+
 ## Ubuntu: the LapCast Linux Client
 
 This is the same client without the applet, so it doesn't need Rust. It should also work on other desktops that support screen sharing, but only COSMIC has been tested.

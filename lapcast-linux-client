@@ -20,6 +20,8 @@ APPLET=$APP.Applet
 APPLET_BIN=$HOME/.local/bin/lapcast-applet
 APPLET_ENTRY=$SHARE/applications/$APPLET.desktop
 APPLET_ICON=$SHARE/icons/hicolor/scalable/apps/$APPLET-symbolic.svg
+APPLET_SHOW=$SHARE/applications/$APP.ShowApplet.desktop              # in the app list: put it back now
+APPLET_LOGIN=${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$APP.ShowApplet.desktop  # at login: put it back if quit
 RUST_MIN=1.93  # needed by libcosmic, COSMIC's toolkit
 OLD_LAUNCHER=$SHARE/applications/lapcast-express.desktop  # from LapCast Express, this tool's first version
 DEFAULT_DELAY=100
@@ -175,6 +177,28 @@ NoDisplay=true
 X-CosmicApplet=true
 X-CosmicHoverPopup=End
 D
+  mkdir -p "${APPLET_LOGIN%/*}" || { echo "couldn't install the applet"; return 1; }
+  cat > "$APPLET_SHOW" <<D
+[Desktop Entry]
+Type=Application
+Name=LapCast Panel Icon
+Comment=Put LapCast back in the panel after quitting it
+Exec=$APPLET_BIN --show
+Icon=$APPLET-symbolic
+Terminal=false
+Categories=Utility;
+Keywords=cast;display;miracast;applet;
+D
+  cat > "$APPLET_LOGIN" <<D
+[Desktop Entry]
+Type=Application
+Name=LapCast Panel Icon
+Comment=Put LapCast back in the panel if it was quit
+Exec=$APPLET_BIN --show-if-quit
+Terminal=false
+NoDisplay=true
+OnlyShowIn=COSMIC;
+D
   rm -f "$SHARE/applications/$APP.Panel.desktop" "$SHARE/icons/hicolor/scalable/apps/$APP.Panel-symbolic.svg"  # from an early version
   say "Installed the applet. To put it in the top right corner: Settings > Desktop > Panel > Configure panel"
   say "applets > Add applet > LapCast, then drag it to the end section. If it isn't listed, or you're updating"
@@ -229,7 +253,7 @@ cmd_applet() {
 cmd_remove() {
   running $APP && die "the client is open or casting. Close it, or stop casting in the applet, and try again"
   if built; then flatpak uninstall --user -y "$APP" || die "couldn't remove it"; fi
-  rm -rf "$WORK"; rm -f "$APPLET_BIN" "$APPLET_ENTRY" "$APPLET_ICON"
+  rm -rf "$WORK"; rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/lapcast/quit-applet" "$APPLET_BIN" "$APPLET_ENTRY" "$APPLET_ICON" "$APPLET_SHOW" "$APPLET_LOGIN"
   say "Removed. If LapCast is still in your panel, take it out in Settings > Desktop > Panel."
   say "To also clear build tools nothing else uses: flatpak uninstall --user --unused"
 }

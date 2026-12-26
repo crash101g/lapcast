@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use crate::client::{self, Cast, Display, Found, Phase};
+use crate::{
+    client::{self, Cast, Display, Found, Phase},
+    panel,
+};
 use cosmic::{
     Element, Task, app,
     iced::{
@@ -39,6 +42,7 @@ pub enum Message {
     Cast(Cast),
     Stop,
     OpenWindow,
+    Quit,
     Done,
 }
 
@@ -46,7 +50,7 @@ impl cosmic::Application for Applet {
     type Executor = cosmic::executor::Default;
     type Flags = ();
     type Message = Message;
-    const APP_ID: &'static str = "io.github.crash101g.LapCastClient.Applet";
+    const APP_ID: &'static str = panel::ID;
 
     fn core(&self) -> &app::Core {
         &self.core
@@ -138,6 +142,12 @@ impl cosmic::Application for Applet {
                     None => open,
                 };
             }
+            Message::Quit => {
+                // Leaving the panel's list makes COSMIC stop the applet, and any cast with it.
+                if let Err(e) = panel::quit() {
+                    self.error = Some(e);
+                }
+            }
             Message::Done => {}
         }
         Task::none()
@@ -174,7 +184,7 @@ impl cosmic::Application for Applet {
             col = col.push(
                 widget::button::destructive("Stop casting").on_press_maybe(s.stop.is_some().then_some(Message::Stop)),
             );
-            return self.core.applet.popup_container(col).into();
+            return self.core.applet.popup_container(col.push(quit())).into();
         }
 
         if let Some(error) = &self.error {
@@ -185,7 +195,7 @@ impl cosmic::Application for Applet {
                 col = col.push(widget::text::body(
                     "The LapCast Linux Client isn't installed. Run ./lapcast-linux-client build in LapCast's folder.",
                 ));
-                return self.core.applet.popup_container(col).into();
+                return self.core.applet.popup_container(col.push(quit())).into();
             }
             Some(Found::Failed(why)) => {
                 col = col.push(widget::text::body("Couldn't look for screens.")).push(widget::text::caption(why.as_str()));
@@ -206,7 +216,13 @@ impl cosmic::Application for Applet {
         }
         col = col
             .push(widget::divider::horizontal::default())
-            .push(cosmic::applet::menu_button(widget::text::body("Open LapCast window")).on_press(Message::OpenWindow));
+            .push(cosmic::applet::menu_button(widget::text::body("Open LapCast window")).on_press(Message::OpenWindow))
+            .push(quit());
         self.core.applet.popup_container(col).into()
     }
+}
+
+/// Takes LapCast out of the panel until the next login.
+fn quit<'a>() -> Element<'a, Message> {
+    cosmic::applet::menu_button(widget::text::body("Quit")).on_press(Message::Quit).into()
 }
