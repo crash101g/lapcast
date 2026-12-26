@@ -257,6 +257,7 @@ applet() {
   mkdir -p "${APPLET_BIN%/*}" "${APPLET_ENTRY%/*}" "${APPLET_ICON%/*}" &&
     install -m 755 "$WORK/applet/release/lapcast-applet" "$APPLET_BIN.new" && mv "$APPLET_BIN.new" "$APPLET_BIN" &&
     cp "$ROOT/applet/icons/idle-symbolic.svg" "$APPLET_ICON" || { echo "couldn't install the applet"; return 1; }
+  rm -rf "$WORK/applet" # the build files take about 1.5 GB and the installed applet doesn't need them
   cat > "$APPLET_ENTRY" <<D
 [Desktop Entry]
 Type=Application
