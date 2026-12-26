@@ -3,9 +3,10 @@
 # Run this on the laptop you're casting FROM. On COSMIC it also builds the panel applet in applet/.
 #
 # The client is GNOME Network Displays 0.99.0 (GPL-3.0), built here from the source and recipe
-# Flathub uses, with three changes: its name, ID and icon, so it sits beside the original; a
-# shorter wait before sending (the original holds everything for a fixed 500 ms); and its
-# background service also reports each display's address, which the applet needs.
+# Flathub uses, with these changes: its name, ID and icon, so it sits beside the original; a
+# shorter wait before sending (the original holds everything for a fixed 500 ms); its
+# background service also reports each display's address, which the applet needs; the laptop
+# hosts Wi-Fi Direct links; and it casts to AirPlay receivers too (linux-client/airplay).
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 APP=io.github.crash101g.LapCastClient
@@ -282,6 +283,54 @@ firewall_ready (GObject      *source_object,"""),
       '  g_debug ("NdWfdP2PSink: Got client connection");\n  g_clear_pointer (&sink->host, nd_p2p_host_stop); /* connected: nothing left to help with */\n'),
      ("  g_clear_handle_id (&self->retry_id, g_source_remove);\n",
       "  g_clear_handle_id (&self->retry_id, g_source_remove);\n  g_clear_pointer (&self->host, nd_p2p_host_stop);\n"))
+# cast to AirPlay receivers: see nd-airplay.c
+for f in ("nd-airplay.c", "nd-airplay.h", "nd-bplist.c", "nd-bplist.h", "nd-airplay-sink.c", "nd-airplay-sink.h",
+          "nd-airplay-provider.c", "nd-airplay-provider.h", "playfair"):
+    pathlib.Path(f).rename(f"src/{f}")
+edit("src/meson.build",
+     ("enum_headers = files('nd-sink.h')\n",
+      """# AirPlay, added by LapCast: see nd-airplay.c
+gnome_nd_common_sources += ['nd-airplay.c', 'nd-bplist.c', 'nd-airplay-sink.c']
+if not get_option('systemd_resolved')
+  gnome_nd_common_sources += ['nd-airplay-provider.c']
+endif
+# UxPlay's FairPlay key code, as UxPlay builds it
+playfair = static_library('playfair',
+  files('playfair/hand_garble.c', 'playfair/modified_md5.c', 'playfair/omg_hax.c',
+        'playfair/playfair.c', 'playfair/sap_hash.c'),
+  c_args: ['-w', '-fwrapv'])
+
+enum_headers = files('nd-sink.h')
+"""),
+     ("gnome_nd_common_deps += cc_deps\n",
+      "gnome_nd_common_deps += cc_deps\ngnome_nd_common_deps += [dependency('libcrypto'), dependency('gstreamer-app-1.0'), declare_dependency(link_with: playfair, dependencies: meson.get_compiler('c').find_library('m'))]\n"))
+edit("src/nd-sink.h", ("  ND_SINK_PROTOCOL_CC,\n} NdSinkProtocol;", "  ND_SINK_PROTOCOL_CC,\n  ND_SINK_PROTOCOL_AIRPLAY,\n} NdSinkProtocol;"))
+edit("src/nd-uri-helpers.c",
+     ('#include "nd-cc-sink.h"\n', '#include "nd-airplay-sink.h"\n#include "nd-cc-sink.h"\n'),
+     ("""      sink = ND_SINK (nd_cc_sink_from_uri (uri));
+      break;
+""", """      sink = ND_SINK (nd_cc_sink_from_uri (uri));
+      break;
+
+    case ND_SINK_PROTOCOL_AIRPLAY:
+      sink = ND_SINK (nd_airplay_sink_from_uri (uri));
+      break;
+"""))
+for path, who in (("src/app/nd-window.c", "NdWindow"), ("src/daemon/nd-daemon.c", "NdDaemon")):
+    edit(path,
+         ('#include "nd-cc-provider.h"\n', '#include "nd-cc-provider.h"\n#include "nd-airplay-provider.h"\n'),
+         ("    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (cc_provider));\n",
+          f"""    nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (cc_provider));
+    {{
+      g_autoptr(NdAirplayProvider) airplay_provider = nd_airplay_provider_new (self->avahi_client);
+      g_autoptr(GError) airplay_error = NULL;
+
+      if (nd_airplay_provider_browse (airplay_provider, &airplay_error))
+        nd_meta_provider_add_provider (self->meta_provider, ND_PROVIDER (airplay_provider));
+      else
+        g_warning ("{who}: Couldn't look for AirPlay receivers: %s", airplay_error->message);
+    }}
+"""))
 edit(f"data/{old}.desktop.in",("Name=GNOME Network Displays", f"Name={name}\nComment=Cast this screen to LapCast\nKeywords=miracast;wireless;display;cast;"))
 
 meta = pathlib.Path(f"data/{old}.metainfo.xml.in")
@@ -638,6 +687,8 @@ prepare() { # delay: fetch the pinned recipe and add our changes to it
       git -C "$r" submodule -q update --init --depth 1; } || die "couldn't get the build recipe from Flathub's GitHub page"
   fi
   write_rebrand "$r/rebrand.py" && write_host_c "$r/nd-p2p-host.c" && write_host_h "$r/nd-p2p-host.h" && write_icon "$r/lapcast.svg" && write_symbolic "$r/lapcast-symbolic.svg" || die "can't write to $r"
+  [ -f "$ROOT/linux-client/airplay/nd-airplay.c" ] || die "the linux-client folder isn't beside this script. Get the whole project: git clone https://github.com/crash101g/lapcast"
+  cp "$ROOT"/linux-client/airplay/nd-*.[ch] "$r/" || die "can't write to $r"
   python3 -I - "$r/$ORIGINAL.json" "$r/lapcast.json" "$APP" "$1" <<'PY' || die "the build recipe isn't what was expected"
 import json, sys
 src, dst, app_id, delay = sys.argv[1:]
@@ -648,6 +699,19 @@ app = [x for x in m["modules"] if isinstance(x, dict) and x.get("name") == "gnom
 if len(app) != 1:
     sys.exit("expected one gnome-network-displays module")
 app[0]["sources"] += [{"type": "file", "path": f} for f in ("rebrand.py", "nd-p2p-host.c", "nd-p2p-host.h", "lapcast.svg", "lapcast-symbolic.svg")]
+app[0]["sources"] += [{"type": "file", "path": f"nd-{f}"} for f in
+                      ("airplay.c", "airplay.h", "bplist.c", "bplist.h", "airplay-sink.c", "airplay-sink.h", "airplay-provider.c", "airplay-provider.h")]
+# UxPlay's FairPlay key code (GPL-3.0), from a pinned commit: see nd-airplay.c
+uxplay = "https://raw.githubusercontent.com/FDH2/UxPlay/026f9ba0a59d41002958e32f594c50d4be12c687/lib/playfair/"
+for f, sha in (("hand_garble.c", "cac6be5bb721e07d36d44577d112de63b40b8a12dd663495cd7cd600ab8743e4"),
+               ("modified_md5.c", "850c815fd99c9f8459e2ff323c25963e20873328b838cda33fff88400fba2667"),
+               ("omg_hax.c", "1bfdce59d4b462cf3b5c39f3d8b3f0f6a9c20eccf003128f972bcc7572f50823"),
+               ("omg_hax.h", "839517a07a208435bce0f789f3c7a3b10d698f65509fdb6a2e601249ac4e3e88"),
+               ("playfair.c", "322077cfb1f4ca555c302ec4f4f718c7daa42fbb358f9c7738e95d522263b707"),
+               ("playfair.h", "5160ba53c5557f207d81998cc17a126ecb07842dc157c002ed54b397c536e613"),
+               ("sap_hash.c", "ec90021e184776e825582486588d3edf61f70b494bf74915e28bd6d37870a70d"),
+               ("LICENSE.md", "0b7cf235e6136b426f00870c3200bac308950973d062a733bdc3fc1eca36fa06")):
+    app[0]["sources"].append({"type": "file", "url": uxplay + f, "sha256": sha, "dest": "playfair"})
 app[0]["sources"].append({"type": "shell", "commands": [f"python3 rebrand.py {app_id} {int(delay)}"]})
 json.dump(m, open(dst, "w"), indent=2)
 PY

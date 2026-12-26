@@ -1,0 +1,759 @@
+/* nd-airplay.c: added by LapCast. GPL-3.0-or-later, like the rest of GNOME Network Displays.
+ *
+ * Screen mirroring to AirPlay receivers that use the original (AirPlay 1) mirroring protocol
+ * without pairing, such as UxPlay. The session:
+ *
+ * 1. FairPlay setup over the RTSP control connection. The receiver's two answers are fixed,
+ *    and it keeps our second message to unwrap the stream key later.
+ * 2. SETUP with an encrypted key ("ekey"). The receiver unwraps it with the same playfair
+ *    algorithm we run here, so we know the key it gets without having to wrap one.
+ * 3. SETUP for a mirroring stream (type 110), then RECORD.
+ * 4. Video over its own TCP connection: a 128-byte header per frame, then the frame as
+ *    length-prefixed H.264 NAL units, AES-128-CTR encrypted as one continuous stream. A
+ *    codec packet with the SPS and PPS goes before each keyframe, unencrypted.
+ *
+ * The receiver also asks for our time over UDP, NTP style, to place frames on its clock.
+ */
+
+#include <errno.h>
+#include <gio/gio.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#include "nd-airplay.h"
+#include "nd-bplist.h"
+#include "playfair/playfair.h"
+
+#define USER_AGENT "AirPlay/550.10"
+#define SECONDS_1900_TO_1970 2208988800ULL
+#define FEEDBACK_SECONDS 2
+
+struct _NdAirplay
+{
+  gchar          *host;
+  gchar          *url;
+  int             control;
+  int             video;
+  int             timing;
+  GMutex          control_lock;
+  guint           cseq;
+  gint            stop;
+  GThread        *timing_thread;
+  GThread        *feedback_thread;
+
+  guint           width;
+  guint           height;
+  guint8          aeskey[16];
+  guint8          video_key[16];
+  guint8          video_iv[16];
+  EVP_CIPHER_CTX *ctr;
+
+  GByteArray     *sps;
+  GByteArray     *pps;
+  gboolean        sent_codec;
+};
+
+/* ------------------------------------------------------------------ clock */
+
+/* Our clock in nanoseconds. Monotonic: the receiver works out its offset from it. */
+static guint64
+now_ns (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (guint64) ts.tv_sec * G_GUINT64_CONSTANT (1000000000) + ts.tv_nsec;
+}
+
+/* NTP's 32.32 fixed point. The timing replies count from 1900; video timestamps don't. */
+static guint64
+to_ntp (guint64 ns, gboolean from_1900)
+{
+  guint64 secs = ns / 1000000000 + (from_1900 ? SECONDS_1900_TO_1970 : 0);
+  guint64 frac = ((ns % 1000000000) << 32) / 1000000000;
+
+  return (secs << 32) | frac;
+}
+
+static void
+put_be64 (guint8 *p, guint64 v)
+{
+  for (int i = 0; i < 8; i++)
+    p[i] = v >> (56 - 8 * i);
+}
+
+static void
+put_le32 (guint8 *p, guint32 v)
+{
+  for (int i = 0; i < 4; i++)
+    p[i] = v >> (8 * i);
+}
+
+static void
+put_le64 (guint8 *p, guint64 v)
+{
+  for (int i = 0; i < 8; i++)
+    p[i] = v >> (8 * i);
+}
+
+static void
+put_le_float (guint8 *p, gfloat f)
+{
+  guint32 bits;
+
+  memcpy (&bits, &f, sizeof bits);
+  put_le32 (p, bits);
+}
+
+/* ---------------------------------------------------------------- sockets */
+
+static int
+tcp_connect (const char *host, guint16 port, GError **error)
+{
+  struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *res = NULL;
+  g_autofree char *service = g_strdup_printf ("%u", port);
+  int fd = -1, err;
+
+  if ((err = getaddrinfo (host, service, &hints, &res)) != 0)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND, "can't find %s: %s", host, gai_strerror (err));
+      return -1;
+    }
+  for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next)
+    {
+      struct timeval timeout = { 5, 0 };
+      int one = 1;
+
+      fd = socket (ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+      if (fd < 0)
+        continue;
+      setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+      setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+      setsockopt (fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      if (connect (fd, ai->ai_addr, ai->ai_addrlen) < 0)
+        {
+          close (fd);
+          fd = -1;
+        }
+    }
+  freeaddrinfo (res);
+  if (fd < 0)
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED, "can't connect to %s port %u", host, port);
+  return fd;
+}
+
+static gboolean
+send_all (int fd, const void *data, gsize len, GError **error)
+{
+  const guint8 *p = data;
+
+  while (len > 0)
+    {
+      ssize_t n = send (fd, p, len, MSG_NOSIGNAL);
+
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        {
+          g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno), "the receiver stopped listening: %s", g_strerror (errno));
+          return FALSE;
+        }
+      p += n;
+      len -= n;
+    }
+  return TRUE;
+}
+
+/* ------------------------------------------------------------------- RTSP */
+
+/* Sends a request on the control connection and returns the reply's body. */
+static GBytes *
+request (NdAirplay   *ap,
+         const char  *method,
+         const char  *url,
+         const char  *content_type,
+         GBytes      *body,
+         GError     **error)
+{
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new (&ap->control_lock);
+  g_autoptr(GString) head = g_string_new (NULL);
+  g_autoptr(GByteArray) in = g_byte_array_new ();
+  gsize body_len = body ? g_bytes_get_size (body) : 0;
+  guint8 buf[4096];
+  const guint8 *end = NULL;
+  g_auto(GStrv) lines = NULL;
+  guint status = 0;
+  gsize content_length = 0;
+
+  g_string_append_printf (head, "%s %s RTSP/1.0\r\nCSeq: %u\r\nUser-Agent: " USER_AGENT "\r\n", method, url, ++ap->cseq);
+  if (body_len)
+    g_string_append_printf (head, "Content-Type: %s\r\nContent-Length: %" G_GSIZE_FORMAT "\r\n", content_type, body_len);
+  g_string_append (head, "\r\n");
+  if (!send_all (ap->control, head->str, head->len, error) ||
+      (body_len && !send_all (ap->control, g_bytes_get_data (body, NULL), body_len, error)))
+    return NULL;
+
+  /* the reply's head, then as many bytes as Content-Length says */
+  while (!end)
+    {
+      ssize_t n = recv (ap->control, buf, sizeof buf, 0);
+
+      if (n <= 0)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_CLOSED, "no answer to %s %s", method, url);
+          return NULL;
+        }
+      g_byte_array_append (in, buf, n);
+      end = g_strstr_len ((const char *) in->data, in->len, "\r\n\r\n") ? (const guint8 *) g_strstr_len ((const char *) in->data, in->len, "\r\n\r\n") + 4 : NULL;
+      if (!end && in->len > 65536)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "bad answer to %s %s", method, url);
+          return NULL;
+        }
+    }
+  {
+    g_autofree char *head_text = g_strndup ((const char *) in->data, end - in->data);
+
+    lines = g_strsplit (head_text, "\r\n", -1);
+  }
+  if (!lines[0] || sscanf (lines[0], "RTSP/1.0 %u", &status) != 1)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "bad answer to %s %s", method, url);
+      return NULL;
+    }
+  for (guint i = 1; lines[i]; i++)
+    if (g_ascii_strncasecmp (lines[i], "Content-Length:", 15) == 0)
+      content_length = g_ascii_strtoull (lines[i] + 15, NULL, 10);
+  if (content_length > 1 << 20)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "too long an answer to %s %s", method, url);
+      return NULL;
+    }
+  {
+    gsize have = in->len - (end - in->data);
+    g_autoptr(GByteArray) reply = g_byte_array_new ();
+
+    g_byte_array_append (reply, end, MIN (have, content_length));
+    while (reply->len < content_length)
+      {
+        ssize_t n = recv (ap->control, buf, MIN (sizeof buf, content_length - reply->len), 0);
+
+        if (n <= 0)
+          {
+            g_set_error (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_CLOSED, "the answer to %s %s was cut short", method, url);
+            return NULL;
+          }
+        g_byte_array_append (reply, buf, n);
+      }
+    if (status != 200)
+      {
+        g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED, "the receiver refused %s %s: %s", method, url, lines[0] + 9);
+        return NULL;
+      }
+    return g_byte_array_free_to_bytes (g_steal_pointer (&reply));
+  }
+}
+
+static GVariant *
+request_plist (NdAirplay *ap, const char *method, const char *url, GVariant *body, GError **error)
+{
+  g_autoptr(GBytes) out = nd_bplist_write (body);
+  g_autoptr(GBytes) reply = request (ap, method, url, "application/x-apple-binary-plist", out, error);
+
+  if (!reply)
+    return NULL;
+  if (g_bytes_get_size (reply) == 0)
+    return g_variant_ref_sink (g_variant_new_array (G_VARIANT_TYPE ("{sv}"), NULL, 0));
+  return nd_bplist_read (g_bytes_get_data (reply, NULL), g_bytes_get_size (reply), error);
+}
+
+/* --------------------------------------------------------------- FairPlay */
+
+/* Our half of the FairPlay handshake. The receiver doesn't check it: it answers with a fixed
+ * message for the mode we pick, and keeps our second message to unwrap the stream key. */
+static gboolean
+fairplay_setup (NdAirplay *ap, guint8 keymsg[164], GError **error)
+{
+  static const guint8 hello[16] = { 'F', 'P', 'L', 'Y', 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x01, 0xbb };
+  static const guint8 keymsg_head[12] = { 'F', 'P', 'L', 'Y', 0x03, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x98 };
+  g_autoptr(GBytes) out1 = g_bytes_new_static (hello, sizeof hello);
+  g_autoptr(GBytes) reply1 = NULL;
+  g_autoptr(GBytes) out2 = NULL;
+  g_autoptr(GBytes) reply2 = NULL;
+
+  reply1 = request (ap, "POST", "/fp-setup", "application/octet-stream", out1, error);
+  if (!reply1)
+    return FALSE;
+  if (g_bytes_get_size (reply1) != 142)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "unexpected FairPlay answer (%" G_GSIZE_FORMAT " bytes)", g_bytes_get_size (reply1));
+      return FALSE;
+    }
+
+  memcpy (keymsg, keymsg_head, sizeof keymsg_head);
+  RAND_bytes (keymsg + sizeof keymsg_head, 164 - sizeof keymsg_head);
+  keymsg[12] = hello[14]; /* the mode, as in the first message */
+  out2 = g_bytes_new (keymsg, 164);
+  reply2 = request (ap, "POST", "/fp-setup", "application/octet-stream", out2, error);
+  if (!reply2)
+    return FALSE;
+  if (g_bytes_get_size (reply2) != 32 || memcmp (g_bytes_get_data (reply2, NULL) + 12, keymsg + 144, 20) != 0)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "unexpected FairPlay handshake answer");
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static void
+sha512_16 (const char *label, const guint8 key[16], guint8 out[16])
+{
+  guint8 digest[64];
+  unsigned int len = 0;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new ();
+
+  EVP_DigestInit_ex (ctx, EVP_sha512 (), NULL);
+  EVP_DigestUpdate (ctx, label, strlen (label));
+  EVP_DigestUpdate (ctx, key, 16);
+  EVP_DigestFinal_ex (ctx, digest, &len);
+  EVP_MD_CTX_free (ctx);
+  memcpy (out, digest, 16);
+}
+
+/* ----------------------------------------------------------------- timing */
+
+static gpointer
+timing_thread (gpointer data)
+{
+  NdAirplay *ap = data;
+
+  while (!g_atomic_int_get (&ap->stop))
+    {
+      struct pollfd pfd = { .fd = ap->timing, .events = POLLIN };
+      struct sockaddr_storage from;
+      socklen_t from_len = sizeof from;
+      guint8 req[128], reply[32] = { 0x80, 0xd3, 0x00, 0x07 };
+      ssize_t n;
+      guint64 received;
+
+      if (poll (&pfd, 1, 500) <= 0)
+        continue;
+      n = recvfrom (ap->timing, req, sizeof req, 0, (struct sockaddr *) &from, &from_len);
+      received = now_ns ();
+      if (n < 32 || (req[1] & 0x7f) != 0x52)
+        continue;
+      memcpy (reply + 8, req + 24, 8);                 /* their send time, as the reference */
+      put_be64 (reply + 16, to_ntp (received, TRUE));  /* when we got it */
+      put_be64 (reply + 24, to_ntp (now_ns (), TRUE)); /* when we answer */
+      sendto (ap->timing, reply, sizeof reply, 0, (struct sockaddr *) &from, from_len);
+    }
+  return NULL;
+}
+
+/* The receiver asks for our time unprompted, which a firewall such as ufw turns away. One
+ * empty packet from our timing port to the receiver's makes its requests replies to that, which
+ * firewalls let in. The receiver ignores an empty packet. */
+static void
+open_timing_path (NdAirplay *ap, GVariant *setup_reply)
+{
+  struct sockaddr_storage peer;
+  struct sockaddr_in6 to = { .sin6_family = AF_INET6 };
+  socklen_t len = sizeof peer;
+  guint64 port = 0;
+
+  if (!g_variant_lookup (setup_reply, "timingPort", "t", &port) || port == 0 || port > 65535 ||
+      getpeername (ap->control, (struct sockaddr *) &peer, &len) < 0)
+    return;
+  if (peer.ss_family == AF_INET)
+    {
+      /* our timing socket is IPv6, which reaches IPv4 addresses mapped into it */
+      to.sin6_addr.s6_addr[10] = to.sin6_addr.s6_addr[11] = 0xff;
+      memcpy (&to.sin6_addr.s6_addr[12], &((struct sockaddr_in *) &peer)->sin_addr, 4);
+    }
+  else if (peer.ss_family == AF_INET6)
+    {
+      to.sin6_addr = ((struct sockaddr_in6 *) &peer)->sin6_addr;
+      to.sin6_scope_id = ((struct sockaddr_in6 *) &peer)->sin6_scope_id;
+    }
+  else
+    return;
+  to.sin6_port = htons (port);
+  sendto (ap->timing, "", 0, 0, (struct sockaddr *) &to, sizeof to);
+}
+
+/* Keeps the session alive, as Apple's senders do. */
+static gpointer
+feedback_thread (gpointer data)
+{
+  NdAirplay *ap = data;
+  gint64 next = g_get_monotonic_time () + FEEDBACK_SECONDS * G_USEC_PER_SEC;
+
+  while (!g_atomic_int_get (&ap->stop))
+    {
+      g_autoptr(GBytes) reply = NULL;
+      g_autoptr(GError) error = NULL;
+
+      if (g_get_monotonic_time () < next)
+        {
+          g_usleep (100000);
+          continue;
+        }
+      next += FEEDBACK_SECONDS * G_USEC_PER_SEC;
+      reply = request (ap, "POST", "/feedback", NULL, NULL, &error);
+      if (!reply)
+        {
+          g_message ("NdAirplay: The receiver stopped answering: %s", error->message);
+          g_atomic_int_set (&ap->stop, 1);
+        }
+    }
+  return NULL;
+}
+
+/* ---------------------------------------------------------------- session */
+
+static gchar *
+random_device_id (void)
+{
+  guint8 b[6];
+
+  RAND_bytes (b, sizeof b);
+  b[0] = (b[0] & 0xfe) | 0x02; /* locally administered, unicast */
+  return g_strdup_printf ("%02X:%02X:%02X:%02X:%02X:%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
+}
+
+NdAirplay *
+nd_airplay_connect (const char *host, guint16 port, GError **error)
+{
+  g_autofree NdAirplay *ap = g_new0 (NdAirplay, 1);
+  g_autofree gchar *device_id = random_device_id ();
+  g_autofree gchar *session_uuid = g_uuid_string_random ();
+  const gchar *url = NULL;
+  g_autoptr(GVariant) reply = NULL;
+  g_autoptr(GVariant) streams = NULL;
+  guint8 keymsg[164], ekey[72] = { 'F', 'P', 'L', 'Y', 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3c };
+  guint8 eiv[16];
+  guint64 stream_id, data_port = 0;
+  struct sockaddr_in6 local = { .sin6_family = AF_INET6 };
+  socklen_t local_len = sizeof local;
+  GVariantDict d;
+
+  ap->host = g_strdup (host);
+  ap->control = ap->video = ap->timing = -1;
+  g_mutex_init (&ap->control_lock);
+
+  ap->control = tcp_connect (host, port, error);
+  if (ap->control < 0)
+    goto fail;
+  if (!fairplay_setup (ap, keymsg, error))
+    goto fail;
+
+  /* Any wrapped key will do: we unwrap it the way the receiver will. */
+  RAND_bytes (ekey + 16, sizeof ekey - 16);
+  RAND_bytes (eiv, sizeof eiv);
+  playfair_decrypt (keymsg, ekey, ap->aeskey);
+
+  /* the UDP port the receiver asks for our time on */
+  ap->timing = socket (AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (ap->timing < 0 || bind (ap->timing, (struct sockaddr *) &local, sizeof local) < 0 ||
+      getsockname (ap->timing, (struct sockaddr *) &local, &local_len) < 0)
+    {
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno), "can't open a timing port: %s", g_strerror (errno));
+      goto fail;
+    }
+  ap->timing_thread = g_thread_new ("airplay-timing", timing_thread, ap);
+
+  ap->url = g_strdup_printf ("rtsp://%s/%u", host, g_random_int ());
+  url = ap->url;
+  g_variant_dict_init (&d, NULL);
+  g_variant_dict_insert (&d, "deviceID", "s", device_id);
+  g_variant_dict_insert (&d, "macAddress", "s", device_id);
+  g_variant_dict_insert (&d, "sessionUUID", "s", session_uuid);
+  g_variant_dict_insert (&d, "model", "s", "LapCast");
+  g_variant_dict_insert (&d, "name", "s", "LapCast");
+  g_variant_dict_insert (&d, "sourceVersion", "s", "550.10");
+  g_variant_dict_insert (&d, "isScreenMirroringSession", "b", TRUE);
+  g_variant_dict_insert (&d, "timingProtocol", "s", "NTP");
+  g_variant_dict_insert (&d, "timingPort", "t", (guint64) ntohs (local.sin6_port));
+  g_variant_dict_insert_value (&d, "ekey", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, ekey, sizeof ekey, 1));
+  g_variant_dict_insert_value (&d, "eiv", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, eiv, sizeof eiv, 1));
+  reply = request_plist (ap, "SETUP", url, g_variant_dict_end (&d), error);
+  if (!reply)
+    goto fail;
+  open_timing_path (ap, reply);
+  g_clear_pointer (&reply, g_variant_unref);
+
+  /* the mirroring stream */
+  RAND_bytes ((guint8 *) &stream_id, sizeof stream_id);
+  stream_id &= G_MAXINT64; /* positive, so it reads the same as signed or unsigned */
+  {
+    GVariantBuilder stream, list;
+
+    g_variant_builder_init (&stream, G_VARIANT_TYPE ("a{sv}"));
+    g_variant_builder_add (&stream, "{sv}", "type", g_variant_new_uint64 (110));
+    g_variant_builder_add (&stream, "{sv}", "streamConnectionID", g_variant_new_uint64 (stream_id));
+    g_variant_builder_add (&stream, "{sv}", "latencyMs", g_variant_new_uint64 (90));
+    g_variant_builder_init (&list, G_VARIANT_TYPE ("av"));
+    g_variant_builder_add (&list, "v", g_variant_builder_end (&stream));
+    g_variant_dict_init (&d, NULL);
+    g_variant_dict_insert_value (&d, "streams", g_variant_builder_end (&list));
+  }
+  reply = request_plist (ap, "SETUP", url, g_variant_dict_end (&d), error);
+  if (!reply)
+    goto fail;
+  streams = g_variant_lookup_value (reply, "streams", G_VARIANT_TYPE ("av"));
+  if (streams && g_variant_n_children (streams) > 0)
+    {
+      g_autoptr(GVariant) first = g_variant_get_child_value (streams, 0);
+      g_autoptr(GVariant) stream = g_variant_get_variant (first);
+
+      g_variant_lookup (stream, "dataPort", "t", &data_port);
+    }
+  if (data_port == 0 || data_port > 65535)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "the receiver didn't open a video port");
+      goto fail;
+    }
+
+  {
+    g_autoptr(GBytes) record = request (ap, "RECORD", url, NULL, NULL, error);
+    if (!record)
+      goto fail;
+  }
+
+  ap->video = tcp_connect (host, data_port, error);
+  if (ap->video < 0)
+    goto fail;
+
+  {
+    g_autofree gchar *key_label = g_strdup_printf ("AirPlayStreamKey%" G_GUINT64_FORMAT, stream_id);
+    g_autofree gchar *iv_label = g_strdup_printf ("AirPlayStreamIV%" G_GUINT64_FORMAT, stream_id);
+
+    sha512_16 (key_label, ap->aeskey, ap->video_key);
+    sha512_16 (iv_label, ap->aeskey, ap->video_iv);
+  }
+  ap->ctr = EVP_CIPHER_CTX_new ();
+  EVP_EncryptInit_ex (ap->ctr, EVP_aes_128_ctr (), NULL, ap->video_key, ap->video_iv);
+  ap->sps = g_byte_array_new ();
+  ap->pps = g_byte_array_new ();
+
+  ap->feedback_thread = g_thread_new ("airplay-feedback", feedback_thread, ap);
+  g_message ("NdAirplay: Mirroring to %s (video port %" G_GUINT64_FORMAT ")", host, data_port);
+  return g_steal_pointer (&ap);
+
+fail:
+  nd_airplay_close (g_steal_pointer (&ap));
+  return NULL;
+}
+
+/* ------------------------------------------------------------------ video */
+
+/* Calls fn for each NAL unit in an Annex B byte stream. */
+static void
+for_each_nal (const guint8 *p, gsize len, void (*fn) (const guint8 *nal, gsize len, gpointer data), gpointer data)
+{
+  gsize i = 0, start = 0;
+  gboolean in_nal = FALSE;
+
+  while (i + 3 <= len)
+    {
+      if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1)
+        {
+          if (in_nal)
+            {
+              gsize end = i;
+
+              while (end > start && p[end - 1] == 0) /* a 4-byte start code's leading zero */
+                end--;
+              fn (p + start, end - start, data);
+            }
+          i += 3;
+          start = i;
+          in_nal = TRUE;
+          continue;
+        }
+      i++;
+    }
+  if (in_nal && start < len)
+    fn (p + start, len - start, data);
+}
+
+typedef struct
+{
+  NdAirplay  *ap;
+  GByteArray *frame;
+  gboolean    idr;
+} FrameBuilder;
+
+static void
+add_nal (const guint8 *nal, gsize len, gpointer data)
+{
+  FrameBuilder *fb = data;
+  guint8 type, size[4];
+
+  if (len == 0)
+    return;
+  type = nal[0] & 0x1f;
+  switch (type)
+    {
+    case 7:
+      g_byte_array_set_size (fb->ap->sps, 0);
+      g_byte_array_append (fb->ap->sps, nal, len);
+      return;
+    case 8:
+      g_byte_array_set_size (fb->ap->pps, 0);
+      g_byte_array_append (fb->ap->pps, nal, len);
+      return;
+    case 9:  /* access unit delimiters aren't sent */
+      return;
+    case 5:
+      fb->idr = TRUE;
+      break;
+    }
+  size[0] = len >> 24;
+  size[1] = len >> 16;
+  size[2] = len >> 8;
+  size[3] = len;
+  g_byte_array_append (fb->frame, size, 4);
+  g_byte_array_append (fb->frame, nal, len);
+}
+
+/* The codec packet: the SPS and PPS in avcC form, and the picture size. */
+static gboolean
+send_codec (NdAirplay *ap, guint64 ts, GError **error)
+{
+  guint8 header[128] = { 0 };
+  g_autoptr(GByteArray) avcc = g_byte_array_new ();
+  guint8 fixed[8] = { 0x01, ap->sps->data[1], ap->sps->data[2], ap->sps->data[3], 0xff, 0xe1,
+                      ap->sps->len >> 8, ap->sps->len & 0xff };
+  guint8 pps_head[3] = { 0x01, ap->pps->len >> 8, ap->pps->len & 0xff };
+
+  g_byte_array_append (avcc, fixed, sizeof fixed);
+  g_byte_array_append (avcc, ap->sps->data, ap->sps->len);
+  g_byte_array_append (avcc, pps_head, sizeof pps_head);
+  g_byte_array_append (avcc, ap->pps->data, ap->pps->len);
+
+  put_le32 (header, avcc->len);
+  header[4] = 0x01;
+  header[6] = 0x16;
+  header[7] = 0x01;
+  put_le64 (header + 8, ts);
+  put_le_float (header + 16, ap->width);
+  put_le_float (header + 20, ap->height);
+  put_le_float (header + 40, ap->width);
+  put_le_float (header + 44, ap->height);
+  put_le_float (header + 56, ap->width);
+  put_le_float (header + 60, ap->height);
+  return send_all (ap->video, header, sizeof header, error) &&
+         send_all (ap->video, avcc->data, avcc->len, error);
+}
+
+/**
+ * nd_airplay_send_h264:
+ * @annexb: one access unit, as an H.264 Annex B byte stream
+ *
+ * Sends a frame of @width by @height, stamped with the time now. Keyframes must carry their
+ * SPS and PPS. Not thread safe: send from one thread at a time.
+ */
+gboolean
+nd_airplay_send_h264 (NdAirplay *ap, const guint8 *annexb, gsize len, guint width, guint height, GError **error)
+{
+  FrameBuilder fb = { ap, g_byte_array_new (), FALSE };
+  guint8 header[128] = { 0 };
+  guint64 ts = to_ntp (now_ns (), FALSE);
+  gboolean ok = FALSE;
+  int out_len = 0;
+
+  if (g_atomic_int_get (&ap->stop))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_CLOSED, "the receiver stopped answering");
+      goto out;
+    }
+  for_each_nal (annexb, len, add_nal, &fb);
+  if (width != ap->width || height != ap->height)
+    {
+      ap->width = width;
+      ap->height = height;
+      ap->sent_codec = FALSE; /* the receiver learns the new size from the next codec packet */
+    }
+  if (fb.frame->len == 0)
+    {
+      ok = TRUE;
+      goto out;
+    }
+  if (fb.idr || !ap->sent_codec)
+    {
+      if (ap->sps->len < 4 || ap->pps->len == 0)
+        {
+          ok = TRUE; /* nothing to show until the first keyframe with its SPS and PPS */
+          goto out;
+        }
+      if (!send_codec (ap, ts, error))
+        goto out;
+      ap->sent_codec = TRUE;
+    }
+
+  EVP_EncryptUpdate (ap->ctr, fb.frame->data, &out_len, fb.frame->data, fb.frame->len);
+  put_le32 (header, fb.frame->len);
+  header[4] = 0x00;
+  header[5] = fb.idr ? 0x10 : 0x00;
+  put_le64 (header + 8, ts);
+  ok = send_all (ap->video, header, sizeof header, error) &&
+       send_all (ap->video, fb.frame->data, fb.frame->len, error);
+
+out:
+  g_byte_array_unref (fb.frame);
+  return ok;
+}
+
+gboolean
+nd_airplay_alive (NdAirplay *ap)
+{
+  return !g_atomic_int_get (&ap->stop);
+}
+
+void
+nd_airplay_get_video_key (NdAirplay *ap, guint8 key[16], guint8 iv[16])
+{
+  memcpy (key, ap->video_key, 16);
+  memcpy (iv, ap->video_iv, 16);
+}
+
+void
+nd_airplay_close (NdAirplay *ap)
+{
+  if (!ap)
+    return;
+  if (ap->control >= 0 && !g_atomic_int_get (&ap->stop) && ap->video >= 0 && ap->url)
+    {
+      g_autoptr(GBytes) reply = request (ap, "TEARDOWN", ap->url, NULL, NULL, NULL);
+    }
+  g_atomic_int_set (&ap->stop, 1);
+  if (ap->timing_thread)
+    g_thread_join (ap->timing_thread);
+  if (ap->feedback_thread)
+    g_thread_join (ap->feedback_thread);
+  if (ap->video >= 0)
+    close (ap->video);
+  if (ap->timing >= 0)
+    close (ap->timing);
+  if (ap->control >= 0)
+    close (ap->control);
+  if (ap->ctr)
+    EVP_CIPHER_CTX_free (ap->ctr);
+  if (ap->sps)
+    g_byte_array_unref (ap->sps);
+  if (ap->pps)
+    g_byte_array_unref (ap->pps);
+  g_mutex_clear (&ap->control_lock);
+  g_free (ap->host);
+  g_free (ap->url);
+  g_free (ap);
+}

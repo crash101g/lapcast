@@ -143,6 +143,7 @@ flatpak run org.gnome.NetworkDisplays
 - **Tested so far:** mirroring from Ubuntu with COSMIC to the PC, using GNOME Network Displays and an earlier version of the client, and to the onn using the applet. Ubuntu's normal desktop hasn't been tried. Please open an issue to say how it goes.
 - **Casting to the onn:** use the applet or the LapCast Linux Client, not GNOME Network Displays. Left alone, the onn hosts the Wi-Fi Direct connection, then stops answering partway through, so the cast fails. LapCast's client makes the laptop host instead, and the onn joins it. It also restores the Wi-Fi region if the laptop's Wi-Fi card has dropped it, which some Intel cards do a minute or two after a cast; without it, the laptop can't host on a 5 GHz channel.
 - **Casting to the onn again:** after a cast ends, the onn only listens for a new one about once a minute. A cast started straight away can take up to a minute, and the client retries twice before giving up.
+- **AirPlay:** the client also casts to AirPlay receivers that use the original AirPlay screen mirroring, such as [UxPlay](https://github.com/FDH2/UxPlay) on a Linux PC. They're listed with the other displays, marked "(AirPlay)" unless the name already says so. Picture only for now: there's no sound yet. AirPlay 2 receivers, such as Samsung TVs and Fire TVs, aren't listed, because they need a pairing step the client doesn't have yet. Tested with UxPlay 1.73 and 1.74.
 - **Delay:** the client waits 100 ms before sending, and the original 500 ms. If it stutters, use `./lapcast-linux-client build --delay 200`. Some lag always remains.
 - **Extending** needs a desktop that can share a virtual screen. COSMIC 1.12 can't, so it mirrors. GNOME should offer one.
 
@@ -200,13 +201,14 @@ On the onn, finish with Developer options > **Revoke USB debugging authorization
 
 - [AirShow](https://github.com/zitlem/AirShow) by zitlem, GPL-3.0. LapCast downloads it and edits its own local copy ([`lib/patch-airshow.py`](lib/patch-airshow.py)): the 60 Hz mode, and the title on the waiting screen.
 - [android-miracast](https://github.com/PanicTitan/android-miracast) by PanicTitan, Apache-2.0. Used unchanged, or with TV remote support added if you run `receiver/build.sh` ([`receiver/tv-remote.patch`](receiver/tv-remote.patch)).
-- [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. The LapCast Linux Client is a modified version of it, not made or endorsed by GNOME. It's built on your laptop from the original source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), changing the sending delay, name, app ID and icon, and adding each display's address to its background service for the applet.
+- [GNOME Network Displays](https://gitlab.gnome.org/GNOME/gnome-network-displays) by the GNOME project, GPL-3.0. The LapCast Linux Client is a modified version of it, not made or endorsed by GNOME. It's built on your laptop from the original source and [Flathub's build recipe](https://github.com/flathub/org.gnome.NetworkDisplays), changing the sending delay, name, app ID and icon, adding each display's address to its background service for the applet, making the laptop host Wi-Fi Direct links, and adding AirPlay casting.
+- [UxPlay](https://github.com/FDH2/UxPlay) by F. Duncanh and others, GPL-3.0. For AirPlay, the client's build downloads UxPlay's FairPlay key code (`lib/playfair`) from a pinned commit and checks it against fixed checksums.
 - [libcosmic](https://github.com/pop-os/libcosmic) by System76, MPL-2.0. The COSMIC applet is built with it.
 
 This repository contains none of these programs. Please don't redistribute the edited AirShow copy: it bundles a Google Cast key with no licence of its own, and GPL-3.0 has source-sharing terms.
 
 ## License
 
-LapCast's own scripts, shortcut app, COSMIC applet code and artwork are under the [MIT License](LICENSE). AirShow, android-miracast and GNOME Network Displays aren't part of this repository and keep their own licences.
+LapCast's own scripts, shortcut app, COSMIC applet code and artwork are under the [MIT License](LICENSE). The AirPlay code in [`linux-client/airplay`](linux-client/airplay) is under GPL-3.0-or-later instead, because it becomes part of GNOME Network Displays. AirShow, android-miracast and GNOME Network Displays aren't part of this repository and keep their own licences.
 
 LapCast is a personal project. It isn't affiliated with Apple, Microsoft, onn, Google or the projects above. Built with [Claude Code](https://claude.com/claude-code).
