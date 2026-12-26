@@ -3,7 +3,6 @@
 
 mod app;
 mod client;
-mod host;
 mod panel;
 
 fn main() -> cosmic::iced::Result {

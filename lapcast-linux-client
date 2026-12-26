@@ -175,6 +175,80 @@ nd_wfd_p2p_sink_sink_start_stream (NdSink *sink)
   g_clear_handle_id (&self->p2p_timeout_id, g_source_remove);
   g_clear_handle_id (&self->retry_id, g_source_remove);
 """))
+# host the Wi-Fi Direct link ourselves: see nd-p2p-host.c
+for f in ("nd-p2p-host.c", "nd-p2p-host.h"):
+    pathlib.Path(f).rename(f"src/{f}")
+edit("src/meson.build", ("  'nd-wfd-p2p-sink.c',\n", "  'nd-wfd-p2p-sink.c',\n  'nd-p2p-host.c',\n"))
+edit(p2p,
+     ('#include "nd-firewalld.h"\n', '#include "nd-firewalld.h"\n#include "nd-p2p-host.h"\n'),
+     ("  guint               p2p_timeout_id;\n};", "  guint               p2p_timeout_id;\n  NdP2PHost          *host;\n};"),
+     ("""static void
+firewall_ready (GObject      *source_object,""",
+      """typedef struct
+{
+  NdWFDP2PSink *self;
+  GCancellable *cancellable;
+  NMConnection *connection;
+  GVariant     *options;
+} PendingActivation;
+
+static void
+pending_activation_free (gpointer data)
+{
+  PendingActivation *p = data;
+
+  g_object_unref (p->self);
+  g_object_unref (p->cancellable);
+  g_object_unref (p->connection);
+  g_variant_unref (p->options);
+  g_free (p);
+}
+
+static gboolean
+activate_when_ready (gpointer data)
+{
+  PendingActivation *p = data;
+
+  if (!g_cancellable_is_cancelled (p->cancellable))
+    nm_client_add_and_activate_connection2 (p->self->nm_client,
+                                            p->connection,
+                                            p->self->nm_device,
+                                            nm_object_get_path (NM_OBJECT (p->self->nm_peer)),
+                                            p->options,
+                                            p->cancellable,
+                                            p2p_connected,
+                                            p->self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+firewall_ready (GObject      *source_object,"""),
+     ("""  nm_client_add_and_activate_connection2 (self->nm_client,
+                                          connection,
+                                          self->nm_device,
+                                          nm_object_get_path (NM_OBJECT (self->nm_peer)),
+                                          options,
+                                          self->cancellable,
+                                          p2p_connected,
+                                          self);
+""",
+      """  {
+    PendingActivation *p = g_new0 (PendingActivation, 1);
+
+    p->self = g_object_ref (self);
+    p->cancellable = g_object_ref (self->cancellable);
+    p->connection = g_object_ref (connection);
+    p->options = g_variant_ref_sink (options);
+    g_clear_pointer (&self->host, nd_p2p_host_stop);
+    self->host = nd_p2p_host_start (nm_device_get_iface (self->nm_device),
+                                    nm_wifi_p2p_peer_get_hw_address (self->nm_peer),
+                                    activate_when_ready, p, pending_activation_free);
+  }
+"""),
+     ('  g_debug ("NdWfdP2PSink: Got client connection");\n',
+      '  g_debug ("NdWfdP2PSink: Got client connection");\n  g_clear_pointer (&sink->host, nd_p2p_host_stop); /* connected: nothing left to help with */\n'),
+     ("  g_clear_handle_id (&self->retry_id, g_source_remove);\n",
+      "  g_clear_handle_id (&self->retry_id, g_source_remove);\n  g_clear_pointer (&self->host, nd_p2p_host_stop);\n"))
 edit(f"data/{old}.desktop.in",("Name=GNOME Network Displays", f"Name={name}\nComment=Cast this screen to LapCast\nKeywords=miracast;wireless;display;cast;"))
 
 meta = pathlib.Path(f"data/{old}.metainfo.xml.in")
@@ -206,6 +280,312 @@ for f in (icons / f"scalable/apps/{new}.svg", icons / f"symbolic/apps/{new}-symb
     f.write_bytes(pathlib.Path("lapcast-symbolic.svg" if "symbolic" in f.name else "lapcast.svg").read_bytes())
 PY
 }
+write_host_c() { cat > "$1" <<'C'
+/* nd-p2p-host.c: added by LapCast. GPL-3.0-or-later, like the rest of GNOME Network Displays.
+ *
+ * Makes this computer host the Wi-Fi Direct link when casting to an Android receiver.
+ *
+ * NetworkManager always asks to be the client (GO intent 7). An Android receiver first answers
+ * "not ready yet" while it approves the request, then calls back. When the receiver then hosts
+ * the link, as it does on Wi-Fi (it asks for GO intent 8), some receivers stop transmitting,
+ * and our join never gets through. So while NetworkManager connects, this listens to
+ * wpa_supplicant, and on "not ready" re-authorizes the same peer with GO intent 15 without
+ * sending anything. The callback then makes this computer the host, and NetworkManager, which
+ * is still connecting, adopts the group and runs DHCP for it.
+ *
+ * We may host only where the Wi-Fi card allows it. After a hosted session, Intel cards
+ * sometimes forget their country and lock 5 GHz until they next join the router, so a quick
+ * re-association comes first when the current channel is locked.
+ */
+
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "nd-p2p-host.h"
+
+#define CTRL_DIR "/run/wpa_supplicant/"
+#define NOT_READY "GO Negotiation rejected: status 1"
+#define RESPONSE_FROM "Received GO Negotiation Response from "
+#define BUF_SIZE 16384
+
+struct _NdP2PHost
+{
+  gint           stop;
+  gchar         *p2p;
+  gchar         *wifi;
+  gchar         *peer;
+  GMainContext  *context;
+  GSourceFunc    ready;
+  gpointer       ready_data;
+  GDestroyNotify ready_destroy;
+};
+
+static void
+host_clear (gpointer data)
+{
+  NdP2PHost *host = data;
+
+  g_free (host->p2p);
+  g_free (host->wifi);
+  g_free (host->peer);
+  g_main_context_unref (host->context);
+}
+
+/* Opens a control socket. Ours gets an abstract address: wpa_supplicant runs outside the
+ * sandbox and can't reach a file in our private runtime folder, but it shares our network. */
+static int
+ctrl_open (const char *iface)
+{
+  struct sockaddr_un remote = { .sun_family = AF_UNIX };
+  sa_family_t local = AF_UNIX;
+  struct timeval timeout = { 0, 500000 };
+  int fd = socket (AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+  if (fd < 0)
+    return -1;
+  if (bind (fd, (struct sockaddr *) &local, sizeof local) < 0 ||
+      g_snprintf (remote.sun_path, sizeof remote.sun_path, CTRL_DIR "%s", iface) >= (int) sizeof remote.sun_path ||
+      connect (fd, (struct sockaddr *) &remote, sizeof remote) < 0 ||
+      setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) < 0)
+    {
+      close (fd);
+      return -1;
+    }
+  return fd;
+}
+
+/* Receives one message; FALSE after half a second without one. */
+static gboolean
+ctrl_recv (int fd, char *buf)
+{
+  ssize_t n = recv (fd, buf, BUF_SIZE - 1, 0);
+
+  if (n < 0)
+    return FALSE;
+  buf[n] = '\0';
+  return TRUE;
+}
+
+/* Sends a command and puts its reply in buf, skipping any events in between. */
+static gboolean
+ctrl_command (int fd, const char *cmd, char *buf)
+{
+  gint64 until = g_get_monotonic_time () + 3 * G_USEC_PER_SEC;
+
+  if (send (fd, cmd, strlen (cmd), 0) < 0)
+    return FALSE;
+  while (g_get_monotonic_time () < until)
+    if (ctrl_recv (fd, buf) && buf[0] != '<')
+      return TRUE;
+  return FALSE;
+}
+
+/* Asks for every message, including debug ones: the "not ready" answer is only logged. */
+static gboolean
+ctrl_attach (int fd, char *buf)
+{
+  return ctrl_command (fd, "ATTACH", buf) && g_str_has_prefix (buf, "OK") &&
+         ctrl_command (fd, "LEVEL 2", buf) && g_str_has_prefix (buf, "OK");
+}
+
+/* Whether wpa_supplicant's STATUS and "GET_CAPABILITY freq" replies say that the channel in
+ * use may not start a network (NO_IR). */
+gboolean
+nd_p2p_host_channel_locked (const char *status, const char *channels)
+{
+  g_auto(GStrv) lines = g_strsplit (status, "\n", -1);
+  g_auto(GStrv) chans = NULL;
+  g_autofree char *mhz = NULL;
+  const char *freq = NULL;
+
+  for (guint i = 0; lines[i]; i++)
+    if (g_str_has_prefix (lines[i], "freq="))
+      freq = lines[i] + strlen ("freq=");
+  if (!freq || !*freq)
+    return FALSE;
+
+  mhz = g_strdup_printf (" = %s MHz", freq);
+  chans = g_strsplit (channels, "\n", -1);
+  for (guint i = 0; chans[i]; i++)
+    {
+      const char *at = strstr (chans[i], mhz);
+
+      if (at && (at[strlen (mhz)] == '\0' || at[strlen (mhz)] == ' ') && strstr (at, "(NO_IR)"))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static gboolean
+locked (int fd, char *buf)
+{
+  g_autofree char *status = NULL;
+
+  if (!ctrl_command (fd, "STATUS", buf))
+    return FALSE;
+  status = g_strdup (buf);
+  return ctrl_command (fd, "GET_CAPABILITY freq", buf) && nd_p2p_host_channel_locked (status, buf);
+}
+
+/* If the card may not start a network on the channel it's using, rejoin the router so it
+ * relearns its country. Gives up after 15 s. */
+static void
+unlock_channel (const char *wifi, char *buf)
+{
+  int fd = ctrl_open (wifi);
+
+  if (fd < 0)
+    return;
+  if (locked (fd, buf))
+    {
+      gint64 until = g_get_monotonic_time () + 15 * G_USEC_PER_SEC;
+
+      g_message ("NdP2PHost: The Wi-Fi card can't host on this channel; rejoining the network to fix that");
+      ctrl_command (fd, "REASSOCIATE", buf);
+      while (g_get_monotonic_time () < until && locked (fd, buf))
+        g_usleep (G_USEC_PER_SEC / 2);
+    }
+  close (fd);
+}
+
+static void
+watch (NdP2PHost *host, int fd, char *buf)
+{
+  g_autofree char *from = NULL;
+  gint64 last = 0;
+
+  while (!g_atomic_int_get (&host->stop))
+    {
+      const char *at;
+
+      if (!ctrl_recv (fd, buf) || buf[0] != '<')
+        continue;
+      if ((at = strstr (buf, RESPONSE_FROM)))
+        {
+          at += strlen (RESPONSE_FROM);
+          g_free (from);
+          from = g_strndup (at, strcspn (at, " \n"));
+        }
+      else if (strstr (buf, NOT_READY) && from && g_ascii_strcasecmp (from, host->peer) == 0 &&
+               (last == 0 || g_get_monotonic_time () - last > 3 * G_USEC_PER_SEC))
+        {
+          g_autofree char *cmd = g_strdup_printf ("P2P_CONNECT %s pbc go_intent=15 auth", host->peer);
+
+          last = g_get_monotonic_time ();
+          g_message ("NdP2PHost: The receiver isn't ready yet; offering to host the connection");
+          ctrl_command (fd, cmd, buf);
+          ctrl_command (fd, "P2P_LISTEN 30", buf);
+        }
+    }
+}
+
+static gpointer
+host_thread (gpointer data)
+{
+  NdP2PHost *host = data;
+  g_autofree char *buf = g_malloc (BUF_SIZE);
+  int fd;
+
+  unlock_channel (host->wifi, buf);
+  fd = ctrl_open (host->p2p);
+  if (fd >= 0 && !ctrl_attach (fd, buf))
+    {
+      close (fd);
+      fd = -1;
+    }
+  if (fd < 0)
+    g_message ("NdP2PHost: Couldn't listen to wpa_supplicant; connecting without help");
+
+  /* Attached before NetworkManager starts, so we can't miss the first answer. */
+  g_main_context_invoke_full (host->context, G_PRIORITY_DEFAULT,
+                              host->ready, host->ready_data, host->ready_destroy);
+
+  if (fd >= 0)
+    {
+      watch (host, fd, buf);
+      send (fd, "DETACH", strlen ("DETACH"), 0);
+      close (fd);
+    }
+  g_atomic_rc_box_release_full (host, host_clear);
+  return NULL;
+}
+
+/**
+ * nd_p2p_host_start:
+ * @p2p_iface: NetworkManager's Wi-Fi Direct device, such as p2p-dev-wlo1
+ * @peer: the receiver's address
+ * @ready: called once, from this thread's main context, when NetworkManager may connect
+ *
+ * Returns: (nullable): help that lasts until nd_p2p_host_stop(), or %NULL if there's no
+ * wpa_supplicant to talk to. @ready is called either way.
+ */
+NdP2PHost *
+nd_p2p_host_start (const char    *p2p_iface,
+                   const char    *peer,
+                   GSourceFunc    ready,
+                   gpointer       ready_data,
+                   GDestroyNotify ready_destroy)
+{
+  g_autofree char *socket_path = g_strconcat (CTRL_DIR, p2p_iface ? p2p_iface : "", NULL);
+  NdP2PHost *host;
+
+  if (!peer || !p2p_iface || !g_str_has_prefix (p2p_iface, "p2p-dev-") ||
+      !g_file_test (socket_path, G_FILE_TEST_EXISTS))
+    {
+      GSource *idle = g_idle_source_new ();
+
+      g_message ("NdP2PHost: Can't reach wpa_supplicant; connecting without help");
+      g_source_set_callback (idle, ready, ready_data, ready_destroy);
+      g_source_attach (idle, g_main_context_get_thread_default ());
+      g_source_unref (idle);
+      return NULL;
+    }
+
+  host = g_atomic_rc_box_new0 (NdP2PHost);
+  host->p2p = g_strdup (p2p_iface);
+  host->wifi = g_strdup (p2p_iface + strlen ("p2p-dev-"));
+  host->peer = g_strdup (peer);
+  host->context = g_main_context_ref_thread_default ();
+  host->ready = ready;
+  host->ready_data = ready_data;
+  host->ready_destroy = ready_destroy;
+  g_thread_unref (g_thread_new ("nd-p2p-host", host_thread, g_atomic_rc_box_acquire (host)));
+  return host;
+}
+
+void
+nd_p2p_host_stop (NdP2PHost *host)
+{
+  g_atomic_int_set (&host->stop, 1);
+  g_atomic_rc_box_release_full (host, host_clear);
+}
+C
+}
+write_host_h() { cat > "$1" <<'C'
+/* nd-p2p-host.h: added by LapCast. GPL-3.0-or-later, like the rest of GNOME Network Displays. */
+
+#pragma once
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+typedef struct _NdP2PHost NdP2PHost;
+
+NdP2PHost *nd_p2p_host_start (const char    *p2p_iface,
+                              const char    *peer,
+                              GSourceFunc    ready,
+                              gpointer       ready_data,
+                              GDestroyNotify ready_destroy);
+void       nd_p2p_host_stop (NdP2PHost *host);
+gboolean   nd_p2p_host_channel_locked (const char *status,
+                                       const char *channels);
+
+G_END_DECLS
+C
+}
 write_icon() { cat > "$1" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f6bff"/><stop offset="1" stop-color="#7a3cff"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"><path d="M112 206v-38a26 26 0 0 1 26-26h236a26 26 0 0 1 26 26v164a26 26 0 0 1-26 26H280"/><path d="M112 262a96 96 0 0 1 96 96"/><path d="M112 310a48 48 0 0 1 48 48"/></g><circle cx="118" cy="354" r="15" fill="#fff"/></svg>
 SVG
@@ -224,16 +604,17 @@ prepare() { # delay: fetch the pinned recipe and add our changes to it
       git -C "$r" fetch -q --depth 1 origin "$RECIPE_COMMIT" && git -C "$r" checkout -q FETCH_HEAD &&
       git -C "$r" submodule -q update --init --depth 1; } || die "couldn't get the build recipe from Flathub's GitHub page"
   fi
-  write_rebrand "$r/rebrand.py" && write_icon "$r/lapcast.svg" && write_symbolic "$r/lapcast-symbolic.svg" || die "can't write to $r"
+  write_rebrand "$r/rebrand.py" && write_host_c "$r/nd-p2p-host.c" && write_host_h "$r/nd-p2p-host.h" && write_icon "$r/lapcast.svg" && write_symbolic "$r/lapcast-symbolic.svg" || die "can't write to $r"
   python3 -I - "$r/$ORIGINAL.json" "$r/lapcast.json" "$APP" "$1" <<'PY' || die "the build recipe isn't what was expected"
 import json, sys
 src, dst, app_id, delay = sys.argv[1:]
 m = json.load(open(src))
 m["app-id"], m["branch"] = app_id, "stable"
+m["finish-args"].append("--filesystem=/run/wpa_supplicant")  # to host Wi-Fi Direct links: see nd-p2p-host.c
 app = [x for x in m["modules"] if isinstance(x, dict) and x.get("name") == "gnome-network-displays"]
 if len(app) != 1:
     sys.exit("expected one gnome-network-displays module")
-app[0]["sources"] += [{"type": "file", "path": f} for f in ("rebrand.py", "lapcast.svg", "lapcast-symbolic.svg")]
+app[0]["sources"] += [{"type": "file", "path": f} for f in ("rebrand.py", "nd-p2p-host.c", "nd-p2p-host.h", "lapcast.svg", "lapcast-symbolic.svg")]
 app[0]["sources"].append({"type": "shell", "commands": [f"python3 rebrand.py {app_id} {int(delay)}"]})
 json.dump(m, open(dst, "w"), indent=2)
 PY

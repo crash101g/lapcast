@@ -141,7 +141,7 @@ flatpak run org.gnome.NetworkDisplays
 ```
 
 - **Tested so far:** mirroring from Ubuntu with COSMIC to the PC, using GNOME Network Displays and an earlier version of the client, and to the onn using the applet. Ubuntu's normal desktop hasn't been tried. Please open an issue to say how it goes.
-- **Casting to the onn: use the COSMIC applet.** Left alone, the onn hosts the Wi-Fi Direct connection, then stops answering partway through, so the cast fails. During a cast the applet makes the laptop host instead, and the onn joins it. It also restores the Wi-Fi region if the laptop's Wi-Fi card has dropped it, which some Intel cards do a minute or two after a cast; without it, the laptop can't host on a 5 GHz channel. It needs `iw` (`sudo apt install iw`). The LapCast Linux Client window doesn't do this yet.
+- **Casting to the onn:** use the applet or the LapCast Linux Client, not GNOME Network Displays. Left alone, the onn hosts the Wi-Fi Direct connection, then stops answering partway through, so the cast fails. LapCast's client makes the laptop host instead, and the onn joins it. It also restores the Wi-Fi region if the laptop's Wi-Fi card has dropped it, which some Intel cards do a minute or two after a cast; without it, the laptop can't host on a 5 GHz channel.
 - **Casting to the onn again:** after a cast ends, the onn only listens for a new one about once a minute. A cast started straight away can take up to a minute, and the client retries twice before giving up.
 - **Delay:** the client waits 100 ms before sending, and the original 500 ms. If it stutters, use `./lapcast-linux-client build --delay 200`. Some lag always remains.
 - **Extending** needs a desktop that can share a virtual screen. COSMIC 1.12 can't, so it mirrors. GNOME should offer one.
@@ -168,7 +168,7 @@ flatpak run org.gnome.NetworkDisplays
 | The onn isn't listed | `./lapcast onn`. The TV should say "Ready for Windows Win + K" |
 | Blurry on the PC | Windows picked a low resolution. Set 1920 x 1080 in Display settings |
 | Lag when casting from a Linux laptop | Use the [LapCast Linux Client](#casting-from-a-linux-laptop) |
-| Casting from a Linux laptop to the onn fails | Use the [COSMIC applet](#casting-from-a-linux-laptop), wait a minute after the last cast, then cast again. The first cast from a laptop needs accepting on the TV |
+| Casting from a Linux laptop to the onn fails | Use the [applet or the LapCast Linux Client](#casting-from-a-linux-laptop), wait a minute after the last cast, then cast again. The first cast from a laptop needs accepting on the TV |
 | No sound from a Linux laptop | Set the laptop's sound output to **LapCast** (or **Network-Displays**) while casting |
 | The remote can't select anything on the onn | Install the [version with TV remote support](#onn-4k-pro) |
 | No sound on the onn | Unmute from the pencil button, and pick the wireless display as the sound output in Windows |
@@ -180,6 +180,7 @@ If your employer's policy blocks wireless displays, LapCast can't change that, a
 Please read these before you install.
 
 - **`netdev` group:** any program you run can then control the PC's Wi-Fi, such as changing networks.
+- **LapCast Linux Client** can talk to the laptop's Wi-Fi software (wpa_supplicant) from its sandbox, to host Wi-Fi Direct connections. It could already control Wi-Fi through NetworkManager, like GNOME Network Displays.
 - **AirShow** also opens AirPlay, Google Cast, DLNA and a small web page to your local network while it runs. Close it when you're done.
 - **Network adb** must stay on for `lapcast onn`. Never approve a debugging prompt you didn't cause.
 - **The Android receiver** gets adb access to its own box, which is broad control. It's a young project.
